@@ -8,7 +8,11 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,120 +28,166 @@ data class BluetoothDeviceInfo(
 
 class BleService(private val context: Context) {
     private val TAG = "BleService"
-    
+
     // UUIDs for the service and characteristics
     private val serviceUuid = UUID.fromString("0000181c-0000-1000-8000-00805f9b34fb")
     private val layoutUuid = UUID.fromString("0000def1-0000-1000-8000-00805f9b34fb")
     private val keycodesUuid = UUID.fromString("0000def2-0000-1000-8000-00805f9b34fb")
-    
+
     // Bluetooth manager and adapter
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val bluetoothAdapter = bluetoothManager.adapter
     private var bluetoothGatt: BluetoothGatt? = null
     private var bluetoothScanner: BluetoothLeScanner? = null
-    
+
     // State flows to expose the characteristic values
     private val _layoutData = MutableStateFlow<String?>(null)
     val layoutData = _layoutData.asStateFlow()
-    
+
     private val _keycodesData = MutableStateFlow<String?>(null)
     val keycodesData = _keycodesData.asStateFlow()
-    
+
     // Status of scanning and connection
     private val _isScanning = MutableStateFlow(false)
     val isScanning = _isScanning.asStateFlow()
-    
+
     private val _connectionStatus = MutableStateFlow("Disconnected")
     val connectionStatus = _connectionStatus.asStateFlow()
-    
+
     // Discovered devices list
     private val _discoveredDevices = MutableStateFlow<List<BluetoothDeviceInfo>>(emptyList())
     val discoveredDevices = _discoveredDevices.asStateFlow()
-    
+
     // Queue for characteristic read operations
     private val characteristicReadQueue = ConcurrentLinkedQueue<UUID>()
-    
+
     // Data buffers for multi-chunk characteristics
     private val layoutDataBuffer = StringBuilder()
     private val keycodesDataBuffer = StringBuilder()
     private var currentReading: UUID? = null
-    
+
+    // Offset tracking for large characteristic values
+    private var currentOffset = 0
+    private val handler = Handler(Looper.getMainLooper())
+
+    // Constants
+    private val READ_TIMEOUT_MS = 15000L // 15 second timeout for reads
+    private val MAX_MTU_SIZE = 512 // Attempt to request a larger MTU for better performance
+    private val BOND_TIMEOUT_MS = 20000L // 20 second timeout for bonding
+
+    // Security and connection flags
+    private var isBonding = false
+    private var pendingRead: BluetoothGattCharacteristic? = null
+    private var readRetryCount = 0
+    private val MAX_READ_RETRIES = 3
+
+    // Data reading state
+    private var readingByteBuffer = mutableListOf<Byte>() // Buffer for binary data
+
     init {
         bluetoothScanner = bluetoothAdapter.bluetoothLeScanner
     }
-    
+
     @SuppressLint("MissingPermission")
     fun startScan() {
         if (!hasRequiredPermissions()) {
             _connectionStatus.value = "Missing permissions"
             return
         }
-        
+
         // Clear previous device list
         _discoveredDevices.value = emptyList()
-        
+
         _isScanning.value = true
         _connectionStatus.value = "Scanning..."
-        
+
         bluetoothScanner?.startScan(scanCallback)
     }
-    
+
     @SuppressLint("MissingPermission")
     fun stopScan() {
         if (!hasRequiredPermissions()) return
-        
+
         bluetoothScanner?.stopScan(scanCallback)
         _isScanning.value = false
-        
+
         if (_discoveredDevices.value.isEmpty()) {
             _connectionStatus.value = "No devices found"
         } else {
             _connectionStatus.value = "Please select a device"
         }
     }
-    
+
     @SuppressLint("MissingPermission")
     fun connectToDevice(deviceAddress: String) {
         if (!hasRequiredPermissions()) {
             _connectionStatus.value = "Missing permissions"
             return
         }
-        
+
         val device = _discoveredDevices.value.find { it.address == deviceAddress }?.device
         if (device != null) {
             _connectionStatus.value = "Connecting..."
-            device.connectGatt(context, false, gattCallback)
+
+            // Connect with the appropriate transport method
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                // Use LE connection for Android 6.0+
+                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                // Fallback for older versions
+                device.connectGatt(context, false, gattCallback)
+            }
+
+            // Try to create a bond immediately if not already bonded
+            if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                Log.d(TAG, "Initiating bonding with device")
+                val bondResult = device.createBond()
+                Log.d(TAG, "Bond initiation result: $bondResult")
+
+                if (bondResult) {
+                    _connectionStatus.value = "Bonding..."
+                    isBonding = true
+
+                    // Set a timeout for bonding
+                    handler.postDelayed({
+                        if (isBonding) {
+                            Log.e(TAG, "Bond timeout - continuing without bonding")
+                            isBonding = false
+                        }
+                    }, BOND_TIMEOUT_MS)
+                }
+            }
         } else {
             _connectionStatus.value = "Device not found"
         }
     }
-    
+
     @SuppressLint("MissingPermission")
     fun disconnect() {
         if (!hasRequiredPermissions()) return
-        
+
         bluetoothGatt?.disconnect()
         bluetoothGatt?.close()
         bluetoothGatt = null
         _connectionStatus.value = "Disconnected"
     }
-    
+
     private fun hasRequiredPermissions(): Boolean {
-        return ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == 
+        return ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
     }
-    
+
     @SuppressLint("MissingPermission")
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             if (!hasRequiredPermissions()) return
-            
+
             val device = result.device
             val deviceName = device.name ?: "Unknown Device"
             val deviceAddress = device.address
-            
+
             Log.d(TAG, "Found device: $deviceName ($deviceAddress)")
-            
+
             // Add device to the list if not already present
             val currentList = _discoveredDevices.value.toMutableList()
             if (currentList.none { it.address == deviceAddress }) {
@@ -145,25 +195,58 @@ class BleService(private val context: Context) {
                 _discoveredDevices.value = currentList
             }
         }
-        
+
         override fun onScanFailed(errorCode: Int) {
             Log.e(TAG, "Scan failed with error: $errorCode")
             _isScanning.value = false
             _connectionStatus.value = "Scan failed: $errorCode"
         }
     }
-    
+
     @SuppressLint("MissingPermission")
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            Log.d(TAG, "onConnectionStateChange - status: $status, newState: $newState")
+
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     Log.d(TAG, "Connected to GATT server")
-                    _connectionStatus.value = "Connected, discovering services..."
-                    gatt.discoverServices()
+
+                    // Check bond state before proceeding
+                    val bondState = gatt.device.bondState
+                    Log.d(TAG, "Current bond state: $bondState")
+
+                    if (bondState == BluetoothDevice.BOND_BONDED) {
+                        isBonding = false
+
+                        // No need to set encryption level - handled by system
+                        Log.d(TAG, "Device already bonded, proceeding with MTU request")
+
+                        _connectionStatus.value = "Connected, requesting MTU..."
+
+                        // Request larger MTU first to handle larger characteristic values
+                        gatt.requestMtu(MAX_MTU_SIZE)
+                    } else if (bondState == BluetoothDevice.BOND_BONDING) {
+                        _connectionStatus.value = "Bonding in progress..."
+                        isBonding = true
+                        // Wait for bonding to complete
+                    } else {
+                        // Try creating a bond if not already bonded
+                        val bondResult = gatt.device.createBond()
+                        if (bondResult) {
+                            _connectionStatus.value = "Bonding..."
+                            isBonding = true
+                        } else {
+                            // Proceed without bonding if createBond fails
+                            _connectionStatus.value = "Connected, requesting MTU..."
+                            gatt.requestMtu(MAX_MTU_SIZE)
+                        }
+                    }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     Log.d(TAG, "Disconnected from GATT server")
                     _connectionStatus.value = "Disconnected"
+                    isBonding = false
+                    pendingRead = null
                 }
             } else {
                 Log.w(TAG, "Error $status encountered for connection state, disconnecting...")
@@ -171,103 +254,372 @@ class BleService(private val context: Context) {
                 _connectionStatus.value = "Connection error: $status"
             }
         }
-        
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            Log.d(TAG, "MTU changed to: $mtu, status: $status")
+            _connectionStatus.value = "Connected, discovering services..."
+
+            // After MTU is negotiated, discover services
+            gatt.discoverServices()
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "Services discovered")
+                Log.d(TAG, "Services discovered successfully")
                 _connectionStatus.value = "Services discovered"
                 bluetoothGatt = gatt
-                
-                // Queue characteristic reads
-                characteristicReadQueue.clear()
-                characteristicReadQueue.add(layoutUuid)
-                characteristicReadQueue.add(keycodesUuid)
-                
-                // Reset data buffers
-                layoutDataBuffer.clear()
-                keycodesDataBuffer.clear()
-                
-                // Start reading the first characteristic
-                startNextRead()
+
+                // Log all discovered services and characteristics
+                Log.d(TAG, "Discovered services:")
+                gatt.services?.forEach { discoveredService ->
+                    Log.d(TAG, "Service: ${discoveredService.uuid}")
+                    discoveredService.characteristics?.forEach { discoveredChar ->
+                        Log.d(TAG, "  |- Characteristic: ${discoveredChar.uuid}, " +
+                              "properties: ${discoveredChar.properties}")
+                    }
+                }
+
+                // Look specifically for our target service
+                val targetService = gatt.getService(serviceUuid)
+                if (targetService != null) {
+                    Log.d(TAG, "Found target service: $serviceUuid")
+
+                    // Check if our target characteristics exist
+                    val layoutCharacteristic = targetService.getCharacteristic(layoutUuid)
+                    val keycodesCharacteristic = targetService.getCharacteristic(keycodesUuid)
+
+                    Log.d(TAG, "Layout characteristic exists: ${layoutCharacteristic != null}")
+                    Log.d(TAG, "Keycodes characteristic exists: ${keycodesCharacteristic != null}")
+
+                    // Reset data buffers
+                    layoutDataBuffer.clear()
+                    keycodesDataBuffer.clear()
+
+                    // Prepare to read characteristics
+                    characteristicReadQueue.clear()
+                    characteristicReadQueue.add(layoutUuid)
+                    characteristicReadQueue.add(keycodesUuid)
+
+                    // Add a delay before starting the first read to avoid "pending command" issues
+                    // This gives the BLE stack time to complete any pending operations
+                    handler.postDelayed({
+                        Log.d(TAG, "Starting characteristic reads after delay")
+                        startNextRead()
+                    }, 1000)
+                } else {
+                    Log.e(TAG, "Target service not found: $serviceUuid")
+                    _connectionStatus.value = "Target service not found"
+                }
             } else {
                 Log.w(TAG, "Service discovery failed with status: $status")
                 _connectionStatus.value = "Service discovery failed: $status"
             }
         }
-        
-        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+
+        // Single implementation of onCharacteristicRead callback
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            Log.d(TAG, "onCharacteristicRead callback - UUID: ${characteristic.uuid}, status: $status")
+
+            // Get the value from the characteristic
+            val value = characteristic.value ?: ByteArray(0)
+
+            // Call the common handler method
+            handleCharacteristicRead(gatt, characteristic, value, status)
+        }
+
+        // Common handler for characteristic reads
+        private fun handleCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int
+        ) {
+            handler.removeCallbacksAndMessages(null) // Remove timeout handler
+
+            Log.d(TAG, "Processing characteristic read - UUID: ${characteristic.uuid}, status: $status, size: ${value.size}")
+
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                val uuid = characteristic.uuid
-                val data = String(value)
-                
-                when (uuid) {
-                    layoutUuid -> {
-                        if (value.isEmpty()) {
-                            // Empty chunk means end of data
-                            _layoutData.value = layoutDataBuffer.toString()
-                            currentReading = null
-                            startNextRead()
-                        } else {
-                            // Append data and continue reading
-                            layoutDataBuffer.append(data)
-                            readCharacteristic(gatt, characteristic)
-                        }
-                    }
-                    keycodesUuid -> {
-                        if (value.isEmpty()) {
-                            // Empty chunk means end of data
-                            _keycodesData.value = keycodesDataBuffer.toString()
-                            currentReading = null
-                            startNextRead()
-                        } else {
-                            // Append data and continue reading
-                            keycodesDataBuffer.append(data)
-                            readCharacteristic(gatt, characteristic)
-                        }
-                    }
+                // Add the data to our buffer
+                readingByteBuffer.addAll(value.toList())
+
+                // Log progress
+                Log.d(TAG, "Read data: ${readingByteBuffer.size} bytes")
+                _connectionStatus.value = "Reading data... (${readingByteBuffer.size} bytes)"
+
+                // Process the data and move to next characteristic
+                finalizeCharacteristicRead(characteristic)
+            } else if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
+                       status == 0x85 /* GATT_INSUFFICIENT_ENCRYPTION */ ||
+                       status == 0x86 /* Bonding required */) {
+
+                Log.d(TAG, "Authentication required for read, initiating bonding")
+                pendingRead = characteristic
+
+                if (gatt.device.bondState != BluetoothDevice.BOND_BONDED) {
+                    gatt.device.createBond()
+                    isBonding = true
+                    _connectionStatus.value = "Bonding required..."
                 }
             } else {
-                Log.e(TAG, "Characteristic read failed: $status")
+                Log.e(TAG, "Characteristic read failed with status: $status")
+
+                // Retry logic for failed reads
+                if (readRetryCount < MAX_READ_RETRIES) {
+                    handler.postDelayed({
+                        readRetryCount++
+                        Log.d(TAG, "Retrying read, attempt: $readRetryCount")
+                        readCharacteristicWithRetry(gatt, characteristic)
+                    }, 1000)
+                } else {
+                    // Move to next characteristic
+                    currentReading = null
+                    startNextRead()
+                }
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            Log.d(TAG, "onCharacteristicWrite - UUID: ${characteristic.uuid}, status: $status")
+
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.d(TAG, "Characteristic written successfully")
+            } else {
+                Log.e(TAG, "Characteristic write failed with status: $status")
+            }
+        }
+
+        // Add descriptor write callback for notification setup
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            Log.d(TAG, "onDescriptorWrite - UUID: ${descriptor.uuid}, status: $status")
+
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.d(TAG, "Descriptor written successfully - notifications should now be enabled")
+            } else {
+                Log.e(TAG, "Descriptor write failed with status: $status")
+
+                // If notification setup fails, move to next characteristic
                 currentReading = null
                 startNextRead()
             }
         }
-        
-        @SuppressLint("MissingPermission")
-        private fun readCharacteristic(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            if (!hasRequiredPermissions()) return
-            gatt.readCharacteristic(characteristic)
-        }
     }
-    
+
     @SuppressLint("MissingPermission")
     private fun startNextRead() {
-        if (!hasRequiredPermissions()) return
-        
-        val gatt = bluetoothGatt ?: return
-        
+        if (isBonding) {
+            Log.d(TAG, "Waiting for bonding to complete before continuing")
+            return
+        }
+
+        if (!hasRequiredPermissions()) {
+            Log.e(TAG, "Missing permissions when trying to read characteristics")
+            _connectionStatus.value = "Missing permissions for read"
+            return
+        }
+
+        val gatt = bluetoothGatt
+        if (gatt == null) {
+            Log.e(TAG, "GATT connection is null when trying to read characteristics")
+            _connectionStatus.value = "Connection lost"
+            return
+        }
+
         if (currentReading == null && characteristicReadQueue.isNotEmpty()) {
             val nextUuid = characteristicReadQueue.poll()
             currentReading = nextUuid
-            
+            readRetryCount = 0
+            currentOffset = 0 // Reset offset for new characteristic
+            readingByteBuffer.clear() // Clear buffer for new characteristic
+
+            Log.d(TAG, "Starting read for characteristic: $nextUuid")
+
             val service = gatt.getService(serviceUuid)
             if (service != null) {
                 val characteristic = service.getCharacteristic(nextUuid)
                 if (characteristic != null) {
-                    Log.d(TAG, "Reading characteristic: $nextUuid")
-                    _connectionStatus.value = "Reading characteristic..."
-                    gatt.readCharacteristic(characteristic)
+                    // Set more specific status based on which characteristic we're reading
+                    _connectionStatus.value = if (nextUuid == layoutUuid) {
+                        "Reading layout data..."
+                    } else {
+                        "Reading keycodes data..."
+                    }
+
+                    readCharacteristicWithRetry(gatt, characteristic)
                 } else {
                     Log.e(TAG, "Characteristic not found: $nextUuid")
+                    _connectionStatus.value = "Characteristic not found"
                     currentReading = null
                     startNextRead()
                 }
             } else {
                 Log.e(TAG, "Service not found: $serviceUuid")
                 _connectionStatus.value = "Service not found"
+                currentReading = null
             }
         } else if (characteristicReadQueue.isEmpty() && currentReading == null) {
-            _connectionStatus.value = "All data read successfully"
+            // All characteristics have been processed
+            if (_layoutData.value == null && _keycodesData.value == null) {
+                _connectionStatus.value = "Failed to read data"
+            } else {
+                _connectionStatus.value = "All data read successfully"
+                Log.d(TAG, "Final layout data: ${_layoutData.value?.take(100)}...")
+                Log.d(TAG, "Final keycodes data: ${_keycodesData.value?.take(100)}...")
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readCharacteristicWithRetry(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        Log.d(TAG, "Attempting to read ${characteristic.uuid}, retry count: $readRetryCount")
+
+        // Set read timeout
+        handler.postDelayed({
+            if (currentReading == characteristic.uuid) {
+                Log.e(TAG, "Read timeout for characteristic: ${characteristic.uuid}")
+
+                if (readRetryCount < MAX_READ_RETRIES) {
+                    // Try again
+                    readRetryCount++
+                    Log.d(TAG, "Retrying read for ${characteristic.uuid}, attempt: $readRetryCount")
+                    readCharacteristicWithRetry(gatt, characteristic)
+                } else {
+                    Log.e(TAG, "Maximum retries reached for ${characteristic.uuid}, moving to next")
+                    currentReading = null
+                    startNextRead()
+                }
+            }
+        }, READ_TIMEOUT_MS)
+
+        // Just use direct read approach - don't attempt notifications
+        tryDirectRead(gatt, characteristic)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun tryDirectRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        Log.d(TAG, "Attempting direct read for ${characteristic.uuid}")
+
+        val result = gatt.readCharacteristic(characteristic)
+        Log.d(TAG, "Read request result: $result")
+
+        if (!result) {
+            // Try to determine why it failed
+            val bondState = gatt.device.bondState
+            Log.d(TAG, "Current bond state: $bondState")
+
+            if (bondState != BluetoothDevice.BOND_BONDED) {
+                // If not bonded, try bonding first
+                Log.d(TAG, "Device not bonded, initiating bonding")
+                pendingRead = characteristic
+                val bondResult = gatt.device.createBond()
+                if (bondResult) {
+                    isBonding = true
+                    _connectionStatus.value = "Bonding for auth..."
+                    return // Wait for bonding to complete
+                }
+            }
+
+            if (readRetryCount < MAX_READ_RETRIES) {
+                // Add a delay and retry
+                handler.postDelayed({
+                    readRetryCount++
+                    readCharacteristicWithRetry(gatt, characteristic)
+                }, 1000) // Wait 1 second before retry
+            } else {
+                // Max retries reached, skip this characteristic
+                Log.e(TAG, "Maximum retries reached, moving to next characteristic")
+                handler.removeCallbacksAndMessages(null) // Cancel timeout
+                currentReading = null
+                startNextRead()
+            }
+        }
+    }
+
+    private fun finalizeCharacteristicRead(characteristic: BluetoothGattCharacteristic) {
+        handler.removeCallbacksAndMessages(null) // Remove any pending timeouts
+
+        val uuid = characteristic.uuid
+        // Convert accumulated bytes to string
+        val data = try {
+            String(readingByteBuffer.toByteArray())
+        } catch (e: Exception) {
+            Log.e(TAG, "Error converting accumulated buffer to string: ${e.message}")
+            "Error: ${e.message}"
+        }
+
+        Log.d(TAG, "Finalizing read for ${uuid}, total bytes: ${readingByteBuffer.size}")
+
+        when (uuid) {
+            layoutUuid -> {
+                // Store the complete data
+                _layoutData.value = data
+                Log.d(TAG, "Complete layout data read, length: ${data.length}")
+            }
+            keycodesUuid -> {
+                // Store the complete data
+                _keycodesData.value = data
+                Log.d(TAG, "Complete keycodes data read, length: ${data.length}")
+            }
+        }
+
+        // Reset reading state
+        currentReading = null
+        currentOffset = 0
+        readingByteBuffer.clear()
+
+        // Continue with next characteristic in queue
+        startNextRead()
+    }
+
+    // Handling for Bluetooth bonding receivers
+    @SuppressLint("MissingPermission")
+    fun handleBondStateChanged(device: BluetoothDevice?, state: Int) {
+        Log.d(TAG, "Bond state changed to: $state for device: ${device?.address}")
+
+        if (state == BluetoothDevice.BOND_BONDED) {
+            Log.d(TAG, "Device bonded successfully")
+            isBonding = false
+
+            // If we had a pending read, retry it
+            val gatt = bluetoothGatt
+            val characteristic = pendingRead
+
+            if (gatt != null && characteristic != null && device?.address == gatt.device.address) {
+                Log.d(TAG, "Retrying read after bonding")
+                handler.postDelayed({
+                    val result = gatt.readCharacteristic(characteristic)
+                    Log.d(TAG, "Retry read result: $result")
+
+                    if (!result) {
+                        // If retry fails, continue with next
+                        pendingRead = null
+                        currentReading = null
+                        startNextRead()
+                    }
+                }, 1000) // Wait a second before retrying
+            } else {
+                // Continue with normal flow
+                startNextRead()
+            }
+        } else if (state == BluetoothDevice.BOND_NONE && device?.address == bluetoothGatt?.device?.address) {
+            Log.e(TAG, "Bonding failed")
+            isBonding = false
+            pendingRead = null
+
+            // Continue anyway
+            currentReading = null
+            startNextRead()
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.example.keyboard_assistant
 
 import android.app.Application
+import android.bluetooth.BluetoothDevice
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.delay
@@ -87,6 +88,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     
     fun disconnect() {
         bleService.disconnect()
+    }
+    
+    /**
+     * Handle Bluetooth bond state changes from the BroadcastReceiver
+     */
+    fun handleBondStateChanged(device: BluetoothDevice?, state: Int) {
+        device?.let {
+            bleService.handleBondStateChanged(it, state)
+        }
     }
     
     override fun onCleared() {

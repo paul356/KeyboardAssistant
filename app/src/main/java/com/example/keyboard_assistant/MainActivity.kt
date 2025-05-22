@@ -2,8 +2,15 @@ package com.example.keyboard_assistant
 
 import android.Manifest
 import android.app.Application
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.example.keyboard_assistant.ui.theme.KeyboardAssistantTheme
 
 class MainActivity : ComponentActivity() {
+    private val TAG = "MainActivity"
     private val viewModel: MainViewModel by viewModels()
     
     // Permission launcher
@@ -42,9 +50,37 @@ class MainActivity : ComponentActivity() {
         }
     }
     
+    // Bluetooth bond state change receiver
+    private val bondStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action
+            if (action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
+                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                }
+                
+                val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                val previousBondState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                
+                Log.d(TAG, "Bond state changed from $previousBondState to $bondState for device: ${device?.address}")
+                
+                // Forward bond state changes to the BleService
+                viewModel.handleBondStateChanged(device, bondState)
+            }
+        }
+    }
+    
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        
+        // Register for bond state changes
+        val bondFilter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        registerReceiver(bondStateReceiver, bondFilter)
+        
         setContent {
             KeyboardAssistantTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
@@ -59,6 +95,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+    
+    override fun onDestroy() {
+        super.onDestroy()
+        // Unregister receiver to prevent leaks
+        try {
+            unregisterReceiver(bondStateReceiver)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error unregistering receiver: ${e.message}")
+        }
+        
+        // Make sure to disconnect when the activity is destroyed
+        viewModel.disconnect()
     }
     
     private fun requestBlePermissions() {
