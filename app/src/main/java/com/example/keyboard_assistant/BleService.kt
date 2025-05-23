@@ -32,7 +32,9 @@ class BleService(private val context: Context) {
     // UUIDs for the service and characteristics
     private val serviceUuid = UUID.fromString("0000181c-0000-1000-8000-00805f9b34fb")
     private val layoutUuid = UUID.fromString("0000def1-0000-1000-8000-00805f9b34fb")
-    private val keycodesUuid = UUID.fromString("0000def2-0000-1000-8000-00805f9b34fb")
+    private val layoutOffsetUuid = UUID.fromString("0000def2-0000-1000-8000-00805f9b34fb") // Offset control for layout
+    private val keycodesUuid = UUID.fromString("0000def3-0000-1000-8000-00805f9b34fb") // Changed from def2 to def3
+    private val keycodesOffsetUuid = UUID.fromString("0000def4-0000-1000-8000-00805f9b34fb") // Offset control for keycodes
 
     // Bluetooth manager and adapter
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -83,6 +85,7 @@ class BleService(private val context: Context) {
 
     // Data reading state
     private var readingByteBuffer = mutableListOf<Byte>() // Buffer for binary data
+    private var pendingOffsetWrite = false // Tracks if we're waiting for an offset write to complete
 
     init {
         bluetoothScanner = bluetoothAdapter.bluetoothLeScanner
@@ -170,6 +173,8 @@ class BleService(private val context: Context) {
         bluetoothGatt?.close()
         bluetoothGatt = null
         _connectionStatus.value = "Disconnected"
+        _layoutData.value = null // Clear layout data on disconnect
+        _keycodesData.value = null // Clear keycodes data on disconnect
     }
 
     private fun hasRequiredPermissions(): Boolean {
@@ -300,12 +305,8 @@ class BleService(private val context: Context) {
                     characteristicReadQueue.add(layoutUuid)
                     characteristicReadQueue.add(keycodesUuid)
 
-                    // Add a delay before starting the first read to avoid "pending command" issues
-                    // This gives the BLE stack time to complete any pending operations
-                    handler.postDelayed({
-                        Log.d(TAG, "Starting characteristic reads after delay")
-                        startNextRead()
-                    }, 1000)
+                    // Removed initial delay before starting characteristic reads to speed up BLE response
+                    startNextRead()
                 } else {
                     Log.e(TAG, "Target service not found: $serviceUuid")
                     _connectionStatus.value = "Target service not found"
@@ -391,8 +392,62 @@ class BleService(private val context: Context) {
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 Log.d(TAG, "Characteristic written successfully")
+
+                // Check if this was an offset write before a read
+                if (pendingOffsetWrite &&
+                    (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid)) {
+
+                    Log.d(TAG, "Offset value successfully written, proceeding with data read")
+                    pendingOffsetWrite = false
+
+                    // Determine which data characteristic to read based on which offset was written
+                    val dataCharUuid = when (characteristic.uuid) {
+                        layoutOffsetUuid -> layoutUuid
+                        keycodesOffsetUuid -> keycodesUuid
+                        else -> null
+                    }
+
+                    if (dataCharUuid != null) {
+                        val service = gatt.getService(serviceUuid)
+                        if (service != null) {
+                            val dataChar = service.getCharacteristic(dataCharUuid)
+                            if (dataChar != null) {
+                                Log.d(TAG, "Reading data characteristic ${dataChar.uuid} after setting offset")
+                                // Now read the actual data characteristic
+                                val readResult = gatt.readCharacteristic(dataChar)
+                                Log.d(TAG, "Read request after offset write result: $readResult")
+
+                                if (!readResult) {
+                                    Log.e(TAG, "Failed to read data characteristic after setting offset")
+                                    currentReading = null
+                                    startNextRead()
+                                }
+                            } else {
+                                Log.e(TAG, "Data characteristic not found after setting offset")
+                                currentReading = null
+                                startNextRead()
+                            }
+                        } else {
+                            Log.e(TAG, "Service not found when trying to read after offset")
+                            currentReading = null
+                            startNextRead()
+                        }
+                    } else {
+                        Log.e(TAG, "Invalid offset characteristic UUID: ${characteristic.uuid}")
+                        currentReading = null
+                        startNextRead()
+                    }
+                }
             } else {
                 Log.e(TAG, "Characteristic write failed with status: $status")
+
+                // If this was a failed offset write, move on to next characteristic
+                if (pendingOffsetWrite && (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid)) {
+                    Log.e(TAG, "Offset write failed, skipping read operation")
+                    pendingOffsetWrite = false
+                    currentReading = null
+                    startNextRead()
+                }
             }
         }
 
@@ -502,8 +557,71 @@ class BleService(private val context: Context) {
             }
         }, READ_TIMEOUT_MS)
 
-        // Just use direct read approach - don't attempt notifications
-        tryDirectRead(gatt, characteristic)
+        // First set the offset value before reading the characteristic
+        // Always write the offset for target characteristics, even if offset is 0
+        val isLayoutChar = characteristic.uuid == layoutUuid
+        val isKeycodesChar = characteristic.uuid == keycodesUuid
+
+        if (isLayoutChar || isKeycodesChar) {
+            // Always set offset before reading to ensure a clean state
+            writeOffsetBeforeRead(gatt, characteristic)
+        } else {
+            // For other characteristics, just read directly
+            tryDirectRead(gatt, characteristic)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeOffsetBeforeRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        val offsetUuid = when (characteristic.uuid) {
+            layoutUuid -> layoutOffsetUuid
+            keycodesUuid -> keycodesOffsetUuid
+            else -> null
+        }
+
+        if (offsetUuid == null) {
+            Log.e(TAG, "Invalid characteristic for offset writing: ${characteristic.uuid}")
+            tryDirectRead(gatt, characteristic)
+            return
+        }
+
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            Log.e(TAG, "Service not found when trying to write offset")
+            tryDirectRead(gatt, characteristic)
+            return
+        }
+
+        val offsetChar = service.getCharacteristic(offsetUuid)
+        if (offsetChar == null) {
+            Log.e(TAG, "Offset characteristic not found: $offsetUuid")
+            tryDirectRead(gatt, characteristic)
+            return
+        }
+
+        // Always try to write the offset, even for keycodes characteristic first read
+        // Create a byte array for the offset value (2 bytes, little-endian) since offsets are 16-bit
+        val offsetBytes = ByteArray(2)
+        offsetBytes[0] = (currentOffset and 0xFF).toByte()
+        offsetBytes[1] = ((currentOffset shr 8) and 0xFF).toByte()
+
+        Log.d(TAG, "Writing offset value $currentOffset to ${offsetChar.uuid}")
+
+        // Set the value to the offset characteristic
+        offsetChar.value = offsetBytes
+
+        // Set flag indicating we're waiting for offset write to complete
+        pendingOffsetWrite = true
+
+        // Write the offset value
+        val writeResult = gatt.writeCharacteristic(offsetChar)
+        Log.d(TAG, "Write offset request result: $writeResult")
+
+        if (!writeResult) {
+            Log.e(TAG, "Failed to write offset value, falling back to direct read")
+            pendingOffsetWrite = false
+            tryDirectRead(gatt, characteristic)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -550,6 +668,51 @@ class BleService(private val context: Context) {
         handler.removeCallbacksAndMessages(null) // Remove any pending timeouts
 
         val uuid = characteristic.uuid
+        val valueSize = characteristic.value?.size ?: 0
+
+        // Safety limit - stop reading if we've accumulated more than 4KB of data
+        val MAX_ACCUMULATED_SIZE = 4 * 1024 // 4KB limit
+
+        // Check if we received a zero-length response or a partial chunk
+        val gatt = bluetoothGatt
+        if (gatt != null && characteristic.value != null && characteristic.value.isNotEmpty()) {
+            // We received actual data and not a zero-length response
+            Log.d(TAG, "Read chunk complete (${readingByteBuffer.size} bytes so far), chunk size: $valueSize")
+
+            // Store the previous offset for logging
+            val previousOffset = currentOffset
+
+            // Always increment by actual received data size for now, while we investigate
+            currentOffset += valueSize
+
+            // Log detailed offset information for investigation
+            Log.d(TAG, "OFFSET INVESTIGATION - Characteristic: ${uuid}, " +
+                      "Previous offset: $previousOffset, " +
+                      "Current offset: $currentOffset, " +
+                      "Received bytes: $valueSize, " +
+                      "Total bytes read: ${readingByteBuffer.size}")
+
+            // For the keycodes characteristic, add more detailed logging
+            if (uuid == keycodesUuid) {
+                Log.d(TAG, "KEYCODE INVESTIGATION - Writing offset value $currentOffset " +
+                          "after reading $valueSize bytes from previous offset $previousOffset")
+            }
+
+            // Check if we've hit the safety limit
+            if (readingByteBuffer.size >= MAX_ACCUMULATED_SIZE) {
+                Log.d(TAG, "Reached safety limit of $MAX_ACCUMULATED_SIZE bytes, stopping read")
+                // Continue with finalizing the characteristic read
+            } else {
+                // Schedule another read with increased offset
+                // Removed delay to speed up app response
+                readCharacteristicWithRetry(gatt, characteristic)
+                return
+            }
+        } else {
+            // Zero-length response indicates end of data
+            Log.d(TAG, "Received zero-length response or empty value, reading complete")
+        }
+
         // Convert accumulated bytes to string
         val data = try {
             String(readingByteBuffer.toByteArray())
@@ -574,11 +737,13 @@ class BleService(private val context: Context) {
         }
 
         // Reset reading state
+        pendingOffsetWrite = false
         currentReading = null
         currentOffset = 0
         readingByteBuffer.clear()
 
         // Continue with next characteristic in queue
+        Log.d(TAG, "Proceeding to next characteristic, queue size: ${characteristicReadQueue.size}")
         startNextRead()
     }
 

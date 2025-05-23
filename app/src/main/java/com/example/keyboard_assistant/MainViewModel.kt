@@ -37,13 +37,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             bleService.layoutData.collectLatest { layoutValue ->
-                layoutValue?.let { _layoutData.value = it }
+                _layoutData.value = layoutValue
             }
         }
         
         viewModelScope.launch {
             bleService.keycodesData.collectLatest { keycodesValue ->
-                keycodesValue?.let { _keycodesData.value = it }
+                _keycodesData.value = keycodesValue
             }
         }
         
@@ -88,6 +88,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     
     fun disconnect() {
         bleService.disconnect()
+        // Clear layout and keycodes data when disconnecting
+        _layoutData.value = null
+        _keycodesData.value = null
     }
     
     /**
