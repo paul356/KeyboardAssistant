@@ -16,24 +16,32 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.example.keyboard_assistant.ui.theme.KeyboardAssistantTheme
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val TAG = "MainActivity"
@@ -46,7 +54,10 @@ class MainActivity : ComponentActivity() {
         val allGranted = permissions.entries.all { it.value }
         if (allGranted) {
             // Permissions granted, can start scanning
+            Log.d(TAG, "Permissions granted, starting scan")
             viewModel.startScan()
+        } else {
+            Log.e(TAG, "Permissions denied: ${permissions.entries}")
         }
     }
     
@@ -84,14 +95,45 @@ class MainActivity : ComponentActivity() {
         setContent {
             KeyboardAssistantTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    MainScreen(
+                    SimplifiedMainScreen(
                         viewModel = viewModel,
-                        onScanClick = { requestBlePermissions() },
-                        onStopScanClick = { viewModel.stopScan() },
-                        onDisconnectClick = { viewModel.disconnect() },
-                        onDeviceClick = { deviceAddress -> viewModel.connectToDevice(deviceAddress) },
+                        onSyncClick = { 
+                            Log.d(TAG, "onSyncClick triggered")
+                            requestBlePermissions() 
+                        },
+                        onLongPressSyncButton = { 
+                            Log.d(TAG, "onLongPressSyncButton triggered")
+                            viewModel.showDeviceSelectionDialog() 
+                        },
                         modifier = Modifier.padding(innerPadding)
                     )
+                    
+                    // Device Selection Dialog
+                    if (viewModel.showDeviceSelectionDialog.collectAsState().value) {
+                        DeviceSelectionDialog(
+                            isScanning = viewModel.isScanning.collectAsState().value,
+                            devices = viewModel.discoveredDevices.collectAsState().value,
+                            onStartScanClick = { viewModel.startScan() },
+                            onStopScanClick = { viewModel.stopScan() },
+                            onDeviceSelected = { viewModel.setSyncTargetDevice(it) },
+                            onDismiss = { viewModel.hideDeviceSelectionDialog() }
+                        )
+                    }
+                    
+                    // Key Configuration Dialog
+                    val selectedKey by viewModel.selectedKey.collectAsState()
+                    val totalLayers by viewModel.totalLayers.collectAsState()
+                    
+                    if (selectedKey != null) {
+                        KeyConfigDialog(
+                            key = selectedKey!!,
+                            totalLayers = totalLayers,
+                            onDismiss = { viewModel.selectKey(null) },
+                            onUpdateKey = { key, layer, code ->
+                                viewModel.updateKeyCode(key, layer, code)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -128,19 +170,24 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun MainScreen(
+fun SimplifiedMainScreen(
     viewModel: MainViewModel,
-    onScanClick: () -> Unit,
-    onStopScanClick: () -> Unit,
-    onDisconnectClick: () -> Unit,
-    onDeviceClick: (String) -> Unit,
+    onSyncClick: () -> Unit,
+    onLongPressSyncButton: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val layoutData by viewModel.layoutData.collectAsState()
-    val keycodesData by viewModel.keycodesData.collectAsState()
+    val keyboardLayout by viewModel.keyboardLayout.collectAsState()
+    val currentLayer by viewModel.currentLayer.collectAsState()
+    val totalLayers by viewModel.totalLayers.collectAsState()
+    val syncStatus by viewModel.syncStatus.collectAsState()
+    val syncTargetDevice by viewModel.syncTargetDevice.collectAsState()
+    val modifiedKeysCount by viewModel.modifiedKeysCount.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
-    val isScanning by viewModel.isScanning.collectAsState()
-    val discoveredDevices by viewModel.discoveredDevices.collectAsState()
+    
+    val coroutineScope = rememberCoroutineScope()
+    
+    // Track long press state
+    var isLongPressing by remember { mutableStateOf(false) }
     
     Column(
         modifier = modifier
@@ -148,178 +195,245 @@ fun MainScreen(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = "Bluetooth Keyboard Assistant",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
-        
-        Text(
-            text = "Status: $connectionStatus",
-            fontSize = 16.sp,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
-        
-        Row(
+        // Keyboard layout fills most of the screen
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 16.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            if (isScanning) {
-                Button(onClick = onStopScanClick) {
-                    Text(text = "Stop Scanning")
-                }
-            } else {
-                Button(
-                    onClick = onScanClick,
-                    enabled = connectionStatus == "Disconnected" || connectionStatus == "No devices found" || connectionStatus == "Please select a device"
-                ) {
-                    Text(text = "Scan for Devices")
-                }
-            }
-            
-            Button(
-                onClick = onDisconnectClick,
-                enabled = connectionStatus != "Disconnected" && connectionStatus != "No devices found" && connectionStatus != "Please select a device"
-            ) {
-                Text(text = "Disconnect")
-            }
-        }
-        
-        // Device list - only show when we have devices and not connected
-        if (discoveredDevices.isNotEmpty() && 
-            (connectionStatus == "Disconnected" || connectionStatus == "Please select a device")) {
-            DeviceList(
-                devices = discoveredDevices,
-                onDeviceClick = onDeviceClick,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(200.dp)
-                    .padding(bottom = 16.dp)
-            )
-        }
-        
-        // Layout Data Section
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .fillMaxWidth()
         ) {
-            DataSection(
-                title = "Layout",
-                data = layoutData,
-                modifier = Modifier.padding(bottom = 16.dp)
+            KeyboardLayoutView(
+                keyboardLayout = keyboardLayout,
+                currentLayer = currentLayer,
+                totalLayers = totalLayers,
+                onLayerChange = { viewModel.setCurrentLayer(it) },
+                onKeyClick = { viewModel.selectKey(it) },
+                modifier = Modifier.fillMaxSize()
             )
             
-            // Keycodes Data Section
-            DataSection(
-                title = "Keycodes",
-                data = keycodesData,
-                modifier = Modifier.padding(bottom = 16.dp)
-            )
-        }
-    }
-}
-
-@Composable
-fun DeviceList(
-    devices: List<BluetoothDeviceInfo>,
-    onDeviceClick: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(modifier = modifier) {
-        Text(
-            text = "Select a device:",
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
-        
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = MaterialTheme.shapes.medium
-        ) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(devices) { device ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onDeviceClick(device.address) }
-                            .padding(16.dp)
-                    ) {
-                        Column {
-                            Text(
-                                text = device.name,
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = device.address,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    if (devices.indexOf(device) < devices.size - 1) {
-                        Divider()
-                    }
+            // Show modified keys counter if any keys have been modified
+            if (modifiedKeysCount > 0) {
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                ) {
+                    Text("$modifiedKeysCount", color = MaterialTheme.colorScheme.onTertiary)
                 }
             }
         }
+        
+        Spacer(modifier = Modifier.height(16.dp))
+        
+        // Sync button at the bottom
+        SyncButton(
+            syncStatus = syncStatus,
+            isConnected = connectionStatus == "Connected",
+            hasSyncTarget = syncTargetDevice != null,
+            onClick = { 
+                Log.d("MainActivity", "SyncButton onClick called")
+                viewModel.syncKeyboard()
+            },
+            onLongPress = {
+                Log.d("MainActivity", "SyncButton onLongPress called")
+                onLongPressSyncButton()
+            },
+            onPressStarted = { isLongPressing = true },
+            onPressEnded = { isLongPressing = false },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+        )
+        
+        // Optional: Small status text
+        Text(
+            text = when {
+                syncTargetDevice == null -> "Tap to select a keyboard"
+                connectionStatus == "Disconnected" && syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
+                syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
+                syncStatus == SyncStatus.NOT_SYNCED -> "Tap to sync with keyboard"
+                syncStatus == SyncStatus.SYNCING -> "Syncing..."
+                syncStatus == SyncStatus.SYNCED -> "Synced"
+                else -> "Sync failed, tap to retry"
+            },
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp)
+        )
     }
 }
 
 @Composable
-fun DataSection(
-    title: String,
-    data: String?,
+fun SyncButton(
+    syncStatus: SyncStatus,
+    isConnected: Boolean,
+    hasSyncTarget: Boolean,
+    onClick: () -> Unit,
+    onLongPress: () -> Unit,
+    onPressStarted: () -> Unit,
+    onPressEnded: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
+    // Define colors for different states
+    val buttonColor by animateColorAsState(
+        targetValue = when (syncStatus) {
+            SyncStatus.SYNCED -> Color(0xFF4CAF50)  // Green
+            SyncStatus.ERROR -> Color(0xFFE53935)   // Red
+            else -> Color.White // White for NOT_SYNCED and SYNCING
+        },
+        label = "syncButtonColor"
+    )
+    
+    val contentColor by animateColorAsState(
+        targetValue = when (syncStatus) {
+            SyncStatus.SYNCED -> Color.White
+            SyncStatus.ERROR -> Color.White
+            else -> Color(0xFF1E88E5) // Blue for NOT_SYNCED and SYNCING
+        },
+        label = "syncContentColor"
+    )
+    
+    // Use Surface with combinedClickable modifier to handle both click types
+    Surface(
         modifier = modifier
-            .fillMaxWidth()
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        Log.d("SyncButton", "Press detected")
+                        onPressStarted()
+                        try {
+                            awaitRelease()
+                        } finally {
+                            onPressEnded()
+                        }
+                    },
+                    onTap = { 
+                        Log.d("SyncButton", "Tap detected")
+                        onClick()
+                    },
+                    onLongPress = {
+                        Log.d("SyncButton", "Long press detected")
+                        onLongPress()
+                    }
+                )
+            },
+        color = buttonColor,
+        shape = MaterialTheme.shapes.small,
     ) {
-        Text(
-            text = title,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
-        
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = MaterialTheme.shapes.medium
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
         ) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = "Sync",
+                tint = contentColor,
+                modifier = Modifier.size(24.dp)
+            )
+            
+            Spacer(modifier = Modifier.width(8.dp))
+            
             Text(
-                text = data ?: "No data available",
+                text = when {
+                    !hasSyncTarget -> "Select Keyboard"
+                    syncStatus == SyncStatus.INIT -> "Tap to Sync"
+                    syncStatus == SyncStatus.SYNCING -> "Syncing..."
+                    syncStatus == SyncStatus.SYNCED -> "Synced"
+                    syncStatus == SyncStatus.ERROR -> "Sync Failed"
+                    else -> "Sync"
+                },
+                color = contentColor
+            )
+        }
+    }
+}
+
+@Composable
+fun DeviceSelectionDialog(
+    isScanning: Boolean,
+    devices: List<BluetoothDeviceInfo>,
+    onStartScanClick: () -> Unit,
+    onStopScanClick: () -> Unit,
+    onDeviceSelected: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
                 modifier = Modifier
                     .padding(16.dp)
-                    .heightIn(min = 100.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+                    .width(320.dp)
+            ) {
+                Text(
+                    text = "Select a Keyboard",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.padding(bottom = 16.dp)
+                )
+                
+                Button(
+                    onClick = if (isScanning) onStopScanClick else onStartScanClick,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isScanning) "Stop Scan" else "Scan for Keyboards")
+                }
+                
+                Spacer(modifier = Modifier.height(8.dp))
+                
+                if (devices.isEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp)
+                    ) {
+                        Text(
+                            text = if (isScanning) "Scanning..." else "No devices found",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(300.dp)
+                    ) {
+                        items(devices) { device ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onDeviceSelected(device.address) }
+                                    .padding(vertical = 12.dp, horizontal = 8.dp)
+                            ) {
+                                Column {
+                                    Text(text = device.name)
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = device.address,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Divider()
+                        }
+                    }
+                }
+                
+                Spacer(modifier = Modifier.height(8.dp))
+                
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("Cancel")
+                }
+            }
         }
-    }
-}
-
-@Preview(showBackground = true)
-@Composable
-fun MainScreenPreview() {
-    KeyboardAssistantTheme {
-        MainScreen(
-            viewModel = MainViewModel(Application()),
-            onScanClick = {},
-            onStopScanClick = {},
-            onDisconnectClick = {},
-            onDeviceClick = {},
-            modifier = Modifier.padding(16.dp)
-        )
     }
 }

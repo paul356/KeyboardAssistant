@@ -20,12 +20,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.*
 import java.util.concurrent.ConcurrentLinkedQueue
 
-data class BluetoothDeviceInfo(
-    val device: BluetoothDevice,
-    val name: String,
-    val address: String
-)
-
 class BleService(private val context: Context) {
     private val TAG = "BleService"
 
@@ -35,6 +29,9 @@ class BleService(private val context: Context) {
     private val layoutOffsetUuid = UUID.fromString("0000def2-0000-1000-8000-00805f9b34fb") // Offset control for layout
     private val keycodesUuid = UUID.fromString("0000def3-0000-1000-8000-00805f9b34fb") // Changed from def2 to def3
     private val keycodesOffsetUuid = UUID.fromString("0000def4-0000-1000-8000-00805f9b34fb") // Offset control for keycodes
+    
+    // UUID for layout update (for writing updated layouts back to the keyboard)
+    private val layoutUpdateUuid = UUID.fromString("0000dff1-0000-1000-8000-00805f9b34fb")
 
     // Bluetooth manager and adapter
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -59,6 +56,10 @@ class BleService(private val context: Context) {
     // Discovered devices list
     private val _discoveredDevices = MutableStateFlow<List<BluetoothDeviceInfo>>(emptyList())
     val discoveredDevices = _discoveredDevices.asStateFlow()
+    
+    // Sync update state
+    private val _syncUpdateStatus = MutableStateFlow<String>("NOT_CONNECTED")
+    val syncUpdateStatus = _syncUpdateStatus.asStateFlow()
 
     // Queue for characteristic read operations
     private val characteristicReadQueue = ConcurrentLinkedQueue<UUID>()
@@ -86,6 +87,11 @@ class BleService(private val context: Context) {
     // Data reading state
     private var readingByteBuffer = mutableListOf<Byte>() // Buffer for binary data
     private var pendingOffsetWrite = false // Tracks if we're waiting for an offset write to complete
+    
+    // Layout update state
+    private var layoutUpdateData: String? = null
+    private var updateChunks = mutableListOf<ByteArray>()
+    private var currentUpdateChunkIndex = 0
 
     init {
         bluetoothScanner = bluetoothAdapter.bluetoothLeScanner
@@ -95,6 +101,14 @@ class BleService(private val context: Context) {
     fun startScan() {
         if (!hasRequiredPermissions()) {
             _connectionStatus.value = "Missing permissions"
+            Log.e(TAG, "Cannot start scan: missing permissions")
+            return
+        }
+
+        // Check Bluetooth adapter status
+        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+            _connectionStatus.value = "Bluetooth disabled"
+            Log.e(TAG, "Cannot start scan: Bluetooth adapter is null or disabled")
             return
         }
 
@@ -103,8 +117,15 @@ class BleService(private val context: Context) {
 
         _isScanning.value = true
         _connectionStatus.value = "Scanning..."
+        Log.d(TAG, "Starting BLE scan...")
 
-        bluetoothScanner?.startScan(scanCallback)
+        try {
+            bluetoothScanner?.startScan(scanCallback)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting scan: ${e.message}", e)
+            _connectionStatus.value = "Scan error: ${e.message}"
+            _isScanning.value = false
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -125,43 +146,101 @@ class BleService(private val context: Context) {
     fun connectToDevice(deviceAddress: String) {
         if (!hasRequiredPermissions()) {
             _connectionStatus.value = "Missing permissions"
+            Log.e(TAG, "Cannot connect: missing permissions")
             return
         }
 
+        // Try to find the device in our discovered devices list
         val device = _discoveredDevices.value.find { it.address == deviceAddress }?.device
         if (device != null) {
             _connectionStatus.value = "Connecting..."
+            Log.d(TAG, "Found device in discovered devices, attempting to connect to $deviceAddress")
 
-            // Connect with the appropriate transport method
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                // Use LE connection for Android 6.0+
-                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            } else {
-                // Fallback for older versions
-                device.connectGatt(context, false, gattCallback)
-            }
-
-            // Try to create a bond immediately if not already bonded
-            if (device.bondState != BluetoothDevice.BOND_BONDED) {
-                Log.d(TAG, "Initiating bonding with device")
-                val bondResult = device.createBond()
-                Log.d(TAG, "Bond initiation result: $bondResult")
-
-                if (bondResult) {
-                    _connectionStatus.value = "Bonding..."
-                    isBonding = true
-
-                    // Set a timeout for bonding
-                    handler.postDelayed({
-                        if (isBonding) {
-                            Log.e(TAG, "Bond timeout - continuing without bonding")
-                            isBonding = false
-                        }
-                    }, BOND_TIMEOUT_MS)
+            try {
+                // Connect with the appropriate transport method
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    // Use LE connection for Android 6.0+
+                    Log.d(TAG, "Connecting using TRANSPORT_LE (Android 6.0+)")
+                    device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                } else {
+                    // Fallback for older versions
+                    Log.d(TAG, "Connecting using default transport (older Android)")
+                    device.connectGatt(context, false, gattCallback)
                 }
+
+                // Add a connection timeout
+                handler.postDelayed({
+                    if (_connectionStatus.value == "Connecting...") {
+                        Log.e(TAG, "Connection timeout - device did not respond")
+                        _connectionStatus.value = "Connection timeout"
+                        _syncUpdateStatus.value = "ERROR"
+                        
+                        // Clean up GATT connection
+                        bluetoothGatt?.close()
+                        bluetoothGatt = null
+                    }
+                }, 10000) // 10 second timeout
+
+                // Try to create a bond immediately if not already bonded
+                if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                    Log.d(TAG, "Device not bonded, initiating bonding process")
+                    val bondResult = device.createBond()
+                    Log.d(TAG, "Bond initiation result: $bondResult")
+
+                    if (bondResult) {
+                        _connectionStatus.value = "Bonding..."
+                        isBonding = true
+
+                        // Set a timeout for bonding
+                        handler.postDelayed({
+                            if (isBonding) {
+                                Log.e(TAG, "Bond timeout - continuing without bonding")
+                                isBonding = false
+                            }
+                        }, BOND_TIMEOUT_MS)
+                    }
+                } else {
+                    Log.d(TAG, "Device already bonded, skipping bond process")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error connecting to device: ${e.message}", e)
+                _connectionStatus.value = "Connection error: ${e.message}"
             }
         } else {
-            _connectionStatus.value = "Device not found"
+            // If we can't find the device in our discovered list, try to get it directly from adapter
+            try {
+                Log.d(TAG, "Device not in discovered list, trying to get it from adapter")
+                val directDevice = bluetoothAdapter.getRemoteDevice(deviceAddress)
+                if (directDevice != null) {
+                    Log.d(TAG, "Got device from adapter, attempting to connect")
+                    _connectionStatus.value = "Connecting directly..."
+                    
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        directDevice.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                    } else {
+                        directDevice.connectGatt(context, false, gattCallback)
+                    }
+                    
+                    // Add a connection timeout
+                    handler.postDelayed({
+                        if (_connectionStatus.value == "Connecting directly...") {
+                            Log.e(TAG, "Direct connection timeout - device did not respond")
+                            _connectionStatus.value = "Connection timeout"
+                            _syncUpdateStatus.value = "ERROR"
+                            
+                            // Clean up GATT connection
+                            bluetoothGatt?.close()
+                            bluetoothGatt = null
+                        }
+                    }, 10000) // 10 second timeout
+                } else {
+                    Log.e(TAG, "Could not get device from adapter")
+                    _connectionStatus.value = "Device not found"
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error getting device from adapter: ${e.message}", e)
+                _connectionStatus.value = "Device error: ${e.message}"
+            }
         }
     }
 
@@ -196,7 +275,12 @@ class BleService(private val context: Context) {
             // Add device to the list if not already present
             val currentList = _discoveredDevices.value.toMutableList()
             if (currentList.none { it.address == deviceAddress }) {
-                currentList.add(BluetoothDeviceInfo(device, deviceName, deviceAddress))
+                currentList.add(BluetoothDeviceInfo(
+                    device = device,
+                    name = deviceName,
+                    address = deviceAddress,
+                    bondState = device.bondState
+                ))
                 _discoveredDevices.value = currentList
             }
         }
@@ -292,9 +376,11 @@ class BleService(private val context: Context) {
                     // Check if our target characteristics exist
                     val layoutCharacteristic = targetService.getCharacteristic(layoutUuid)
                     val keycodesCharacteristic = targetService.getCharacteristic(keycodesUuid)
+                    val layoutUpdateCharacteristic = targetService.getCharacteristic(layoutUpdateUuid)
 
                     Log.d(TAG, "Layout characteristic exists: ${layoutCharacteristic != null}")
                     Log.d(TAG, "Keycodes characteristic exists: ${keycodesCharacteristic != null}")
+                    Log.d(TAG, "Layout update characteristic exists: ${layoutUpdateCharacteristic != null}")
 
                     // Reset data buffers
                     layoutDataBuffer.clear()
@@ -305,8 +391,13 @@ class BleService(private val context: Context) {
                     characteristicReadQueue.add(layoutUuid)
                     characteristicReadQueue.add(keycodesUuid)
 
-                    // Removed initial delay before starting characteristic reads to speed up BLE response
-                    startNextRead()
+                    // If we have pending layout updates, process them
+                    if (layoutUpdateData != null && layoutUpdateCharacteristic != null) {
+                        sendLayoutUpdateChunks(gatt, layoutUpdateCharacteristic)
+                    } else {
+                        // Otherwise start normal characteristic read
+                        startNextRead()
+                    }
                 } else {
                     Log.e(TAG, "Target service not found: $serviceUuid")
                     _connectionStatus.value = "Target service not found"
@@ -330,6 +421,16 @@ class BleService(private val context: Context) {
 
             // Call the common handler method
             handleCharacteristicRead(gatt, characteristic, value, status)
+        }
+        
+        // Handle update status read
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            Log.d(TAG, "onCharacteristicChanged - UUID: ${characteristic.uuid}")
+            
+            // Note: There is no update status characteristic, so we don't need to handle any notifications
         }
 
         // Common handler for characteristic reads
@@ -393,8 +494,32 @@ class BleService(private val context: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 Log.d(TAG, "Characteristic written successfully")
 
+                // Check if this is a layout update chunk
+                if (characteristic.uuid == layoutUpdateUuid) {
+                    // Send next chunk if available
+                    if (currentUpdateChunkIndex < updateChunks.size - 1) {
+                        currentUpdateChunkIndex++
+                        Log.d(TAG, "Sending next chunk ${currentUpdateChunkIndex+1}/${updateChunks.size}")
+                        sendNextUpdateChunk(gatt, characteristic)
+                    } else {
+                        // All chunks sent, mark the update as successful immediately
+                        _connectionStatus.value = "Layout update successful"
+                        Log.d(TAG, "All layout update chunks sent successfully, setting syncUpdateStatus to SUCCESS")
+                        _syncUpdateStatus.value = "SUCCESS"
+                        
+                        // Clear update buffer
+                        layoutUpdateData = null
+                        updateChunks.clear()
+                        currentUpdateChunkIndex = 0
+                        
+                        // Refresh layout data by reading the characteristic again
+                        characteristicReadQueue.add(layoutUuid)
+                        Log.d(TAG, "Added layoutUuid to read queue to refresh data")
+                        startNextRead()
+                    }
+                }
                 // Check if this was an offset write before a read
-                if (pendingOffsetWrite &&
+                else if (pendingOffsetWrite &&
                     (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid)) {
 
                     Log.d(TAG, "Offset value successfully written, proceeding with data read")
@@ -441,8 +566,14 @@ class BleService(private val context: Context) {
             } else {
                 Log.e(TAG, "Characteristic write failed with status: $status")
 
+                // If this was a layout update chunk
+                if (characteristic.uuid == layoutUpdateUuid) {
+                    _connectionStatus.value = "Layout update failed"
+                    Log.e(TAG, "Layout update failed, setting syncUpdateStatus to ERROR")
+                    _syncUpdateStatus.value = "ERROR"
+                }
                 // If this was a failed offset write, move on to next characteristic
-                if (pendingOffsetWrite && (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid)) {
+                else if (pendingOffsetWrite && (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid)) {
                     Log.e(TAG, "Offset write failed, skipping read operation")
                     pendingOffsetWrite = false
                     currentReading = null
@@ -467,6 +598,46 @@ class BleService(private val context: Context) {
                 // If notification setup fails, move to next characteristic
                 currentReading = null
                 startNextRead()
+            }
+        }
+    }
+    
+    /**
+     * Process layout update status sent from the keyboard
+     */
+    private fun handleLayoutUpdateStatus(status: Int) {
+        Log.d(TAG, "Received layout update status: $status")
+        
+        when (status) {
+            0 -> { // Success
+                _syncUpdateStatus.value = "SUCCESS"
+                _connectionStatus.value = "Layout update successful"
+                
+                // Clear update buffer
+                layoutUpdateData = null
+                updateChunks.clear()
+                currentUpdateChunkIndex = 0
+                
+                // Refresh layout data by reading the characteristic again
+                characteristicReadQueue.add(layoutUuid)
+                startNextRead()
+            }
+            1 -> { // Version conflict
+                _syncUpdateStatus.value = "VERSION_CONFLICT"
+                _connectionStatus.value = "Layout version conflict, fetching latest"
+                
+                // Clear update buffer
+                layoutUpdateData = null
+                updateChunks.clear()
+                currentUpdateChunkIndex = 0
+                
+                // Refresh layout data by reading the characteristic again
+                characteristicReadQueue.add(layoutUuid)
+                startNextRead()
+            }
+            else -> { // Other error
+                _syncUpdateStatus.value = "ERROR"
+                _connectionStatus.value = "Layout update failed: $status"
             }
         }
     }
@@ -528,7 +699,7 @@ class BleService(private val context: Context) {
             if (_layoutData.value == null && _keycodesData.value == null) {
                 _connectionStatus.value = "Failed to read data"
             } else {
-                _connectionStatus.value = "All data read successfully"
+                _connectionStatus.value = "Connected"
                 Log.d(TAG, "Final layout data: ${_layoutData.value?.take(100)}...")
                 Log.d(TAG, "Final keycodes data: ${_keycodesData.value?.take(100)}...")
             }
@@ -786,5 +957,135 @@ class BleService(private val context: Context) {
             currentReading = null
             startNextRead()
         }
+    }
+    
+    /**
+     * Send layout update to the keyboard
+     */
+    @SuppressLint("MissingPermission")
+    fun sendLayoutUpdate(layoutJson: String) {
+        Log.d(TAG, "Preparing to send layout update: ${layoutJson.take(100)}...")
+        
+        layoutUpdateData = layoutJson
+        _syncUpdateStatus.value = "SYNCING"  // Changed from null to "SYNCING"
+        
+        // Check if we're connected
+        val gatt = bluetoothGatt
+        if (gatt == null) {
+            Log.e(TAG, "Not connected to device")
+            _connectionStatus.value = "Not connected"
+            _syncUpdateStatus.value = "ERROR"
+            return
+        }
+        
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            Log.e(TAG, "Service not found")
+            _connectionStatus.value = "Service not found"
+            _syncUpdateStatus.value = "ERROR"
+            return
+        }
+        
+        val layoutUpdateChar = service.getCharacteristic(layoutUpdateUuid)
+        if (layoutUpdateChar == null) {
+            Log.e(TAG, "Layout update characteristic not found")
+            _connectionStatus.value = "Update characteristic not found"
+            _syncUpdateStatus.value = "ERROR"
+            return
+        }
+        
+        // Prepare the layout data in chunks for sending
+        prepareUpdateChunks(layoutJson)
+        
+        // Send the first chunk
+        sendLayoutUpdateChunks(gatt, layoutUpdateChar)
+    }
+    
+    /**
+     * Split the layout JSON into chunks for sending
+     */
+    private fun prepareUpdateChunks(layoutJson: String) {
+        val data = layoutJson.toByteArray()
+        updateChunks.clear()
+        currentUpdateChunkIndex = 0
+        
+        val chunkSize = 512 // Match with MTU size
+        
+        var offset = 0
+        while (offset < data.size) {
+            val remaining = data.size - offset
+            val currentChunkSize = minOf(chunkSize, remaining)
+            
+            val chunk = ByteArray(currentChunkSize)
+            System.arraycopy(data, offset, chunk, 0, currentChunkSize)
+            
+            updateChunks.add(chunk)
+            offset += currentChunkSize
+        }
+        
+        Log.d(TAG, "Layout update split into ${updateChunks.size} chunks")
+    }
+    
+    /**
+     * Send layout update chunks
+     */
+    @SuppressLint("MissingPermission")
+    private fun sendLayoutUpdateChunks(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        if (updateChunks.isEmpty()) {
+            Log.e(TAG, "No update chunks to send")
+            _connectionStatus.value = "No update data"
+            return
+        }
+        
+        // Start with the first chunk
+        currentUpdateChunkIndex = 0
+        sendNextUpdateChunk(gatt, characteristic)
+    }
+    
+    /**
+     * Send the next layout update chunk
+     */
+    @SuppressLint("MissingPermission")
+    private fun sendNextUpdateChunk(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        if (currentUpdateChunkIndex >= updateChunks.size) {
+            Log.d(TAG, "All layout update chunks sent")
+            return
+        }
+        
+        val chunk = updateChunks[currentUpdateChunkIndex]
+        characteristic.value = chunk
+        
+        _connectionStatus.value = "Sending layout update (${currentUpdateChunkIndex + 1}/${updateChunks.size})..."
+        
+        val writeResult = gatt.writeCharacteristic(characteristic)
+        Log.d(TAG, "Write layout update chunk result: $writeResult")
+        
+        if (!writeResult) {
+            Log.e(TAG, "Failed to send layout update chunk")
+            _connectionStatus.value = "Failed to send layout update"
+            _syncUpdateStatus.value = "ERROR"
+        }
+    }
+
+    /**
+     * Request a fresh read of the keyboard's layout and keycodes data
+     * This can be called when we want to refresh the data without disconnecting
+     */
+    fun refreshKeyboardData() {
+        Log.d(TAG, "Refreshing keyboard data")
+        
+        // Clear any existing state
+        currentReading = null
+        readRetryCount = 0
+        currentOffset = 0
+        readingByteBuffer.clear()
+        
+        // Prepare to read characteristics
+        characteristicReadQueue.clear()
+        characteristicReadQueue.add(layoutUuid)
+        characteristicReadQueue.add(keycodesUuid)
+        
+        // Start reading
+        startNextRead()
     }
 }
