@@ -173,13 +173,8 @@ object KeyboardLayoutParser {
                                         layerCodesMap[layerIndex] = keyCode
 
                                         // Extract a display label from the key code
-                                        // For "BS ____" keys, show empty label; otherwise extract the key name
-                                        val displayLabel = if (keyCode == "BS ____") {
-                                            "" // Empty display for BS keys
-                                        } else {
-                                            val parts = keyCode.split(" ")
-                                            if (parts.size > 1) parts.last() else keyCode
-                                        }
+                                        val parts = keyCode.split(" ")
+                                        val displayLabel = if (parts.size > 1) parts.last() else keyCode
                                         displayLabelsMap[layerIndex] = displayLabel
                                     }
                                 }
