@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,8 +32,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -42,6 +48,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,6 +60,23 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.geometry.center
+import androidx.compose.runtime.derivedStateOf
 
 /**
  * Main component for displaying the keyboard layout
@@ -89,6 +113,9 @@ fun KeyboardLayoutView(
     val keySpacing = 4.dp
     val keyboardPadding = 8.dp
 
+    // State for auto-hide functionality
+    var isScrollbarVisible by remember { mutableStateOf(false) }
+
     Column(modifier = modifier) {
         // Keyboard grid with horizontal scroll
         Box(
@@ -98,7 +125,7 @@ fun KeyboardLayoutView(
         ) {
             // Scrollable keyboard layout
             val scrollState = rememberScrollState()
-            
+
             Row(
                 modifier = Modifier
                     .fillMaxHeight()
@@ -109,11 +136,11 @@ fun KeyboardLayoutView(
                 Column {
                     // Group keys by row
                     val keysByRow = keyboardLayout.keys.groupBy { it.row }
-                    
+
                     // For each row in the layout
                     for (rowIndex in 0 until keyboardLayout.rows) {
                         val rowKeys = keysByRow[rowIndex] ?: emptyList()
-                        
+
                         // Create a row of keys
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(keySpacing)
@@ -121,12 +148,12 @@ fun KeyboardLayoutView(
                             // For each column in this row, find the key or show empty space
                             for (colIndex in 0 until keyboardLayout.columns) {
                                 val key = rowKeys.find { it.column == colIndex }
-                                
+
                                 if (key != null) {
                                     // Calculate width based on key's width property
                                     val width = keySize * key.width + keySpacing * (key.width - 1)
                                     val height = keySize * key.height + keySpacing * (key.height - 1)
-                                    
+
                                     KeyView(
                                         key = key,
                                         currentLayer = currentLayer,
@@ -139,97 +166,180 @@ fun KeyboardLayoutView(
                                 }
                             }
                         }
-                        
+
                         Spacer(modifier = Modifier.height(keySpacing))
                     }
                 }
             }
-            
+
             // Scroll indicator/scrollbar on the right side (overlay)
             LayerSelector(
                 currentLayer = currentLayer,
                 totalLayers = totalLayers,
                 onLayerChange = onLayerChange,
+                isVisible = isScrollbarVisible,
+                onVisibilityChange = { isScrollbarVisible = it },
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .width(36.dp)
+                    .width(48.dp)
             )
         }
     }
 }
 
 /**
- * Layer selector with scrollbar
+ * Layer selector with enhanced auto-hide scrollbar
  */
 @Composable
 fun LayerSelector(
     currentLayer: Int,
     totalLayers: Int,
     onLayerChange: (Int) -> Unit,
+    isVisible: Boolean,
+    onVisibilityChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = modifier
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
-            .padding(4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Layer indicator at the top
-        Text(
-            text = "Layer",
-            style = MaterialTheme.typography.labelMedium,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        
-        Text(
-            text = currentLayer.toString(),
-            style = MaterialTheme.typography.titleMedium,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        
-        Spacer(modifier = Modifier.height(8.dp))
-        
-        // Vertical slider for layer selection
-        // Use a BoxWithConstraints to get the available height
-        BoxWithConstraints(
-            modifier = Modifier
-                .weight(1f)
-                .width(32.dp)
-        ) {
-            val maxHeight = this.maxHeight
-            
-            Column(
-                modifier = Modifier
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-                for (i in totalLayers - 1 downTo 0) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 32.dp, height = maxHeight / totalLayers)
-                            .clickable { onLayerChange(i) }
-                            .background(
-                                if (i == currentLayer) 
-                                    MaterialTheme.colorScheme.primary 
-                                else 
-                                    MaterialTheme.colorScheme.surfaceVariant
-                            )
-                            .padding(4.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = i.toString(),
-                            color = if (i == currentLayer) 
-                                MaterialTheme.colorScheme.onPrimary 
-                            else 
-                                MaterialTheme.colorScheme.onSurfaceVariant
+    // Animation for auto-hide scrollbar (not the indicator)
+    val scrollbarAlpha by animateFloatAsState(
+        targetValue = if (isVisible) 0.5f else 0f,
+        animationSpec = tween(durationMillis = 500),
+        label = "scrollbar_alpha"
+    )
+
+    // Auto-hide timer with restart capability
+    var timerKey by remember { mutableStateOf(0) }
+    
+    LaunchedEffect(isVisible, timerKey) {
+        if (isVisible) {
+            kotlinx.coroutines.delay(1000) // Hide after 1 seconds
+            onVisibilityChange(false)
+        }
+    }
+
+    // Show scrollbar when there are multiple layers
+    if (totalLayers > 1) {
+        Box(modifier = modifier) {
+            // Full scrollbar background with transparency (only when visible) - positioned behind indicator
+            if (scrollbarAlpha > 0f) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(48.dp)
+                        .align(Alignment.CenterEnd)
+                        .background(
+                            MaterialTheme.colorScheme.surface.copy(alpha = scrollbarAlpha),
+                            shape = MaterialTheme.shapes.medium
                         )
+                        .padding(top = 6.dp, bottom = 6.dp, start = 6.dp, end = 6.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.Top
+                ) {
+                    // Space to align with the always-visible indicator
+                    Spacer(modifier = Modifier.height(12.dp)) // Match the padding of the always-visible indicator
+
+                    // Spacer to position the layer selection below the always-visible indicator
+                    Spacer(modifier = Modifier.height(27.dp)) // Height of the always-visible indicator
+                    
+                    Spacer(modifier = Modifier.height(12.dp)) // Additional spacing
+
+                    // Vertical slider for layer selection
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .weight(1f)
+                            .width(27.dp)
+                    ) {
+                        val maxHeight = this.maxHeight
+
+                        Column(
+                            modifier = Modifier.fillMaxHeight(),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            for (i in totalLayers - 1 downTo 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 27.dp, height = maxHeight / totalLayers)
+                                        .clickable { 
+                                            onLayerChange(i)
+                                            onVisibilityChange(true) // Show scrollbar when interacting
+                                            timerKey++ // Restart the timer
+                                        }
+                                        .background(
+                                            if (i == currentLayer)
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                                            else
+                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                            shape = MaterialTheme.shapes.small
+                                        )
+                                        .padding(4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = i.toString(),
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = if (i == currentLayer) FontWeight.Bold else FontWeight.Normal
+                                        ),
+                                        color = if (i == currentLayer)
+                                            MaterialTheme.colorScheme.onPrimary
+                                        else
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
+            }
+
+            // Always visible layer indicator with 50% transparency and 75% size - positioned in front
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 9.dp, end = 6.dp)
+                    .size(27.dp) // 75% of original 36.dp
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        // Show full scrollbar when indicator is tapped
+                        onVisibilityChange(true)
+                        timerKey++ // Restart the timer
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                // Dark circular background with 50% transparency
+                Canvas(
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    val center = size.center
+                    val radius = size.minDimension / 2
+
+                    // Draw dark background circle with 50% transparency
+                    drawCircle(
+                        color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.5f),
+                        radius = radius,
+                        center = center
+                    )
+
+                    // Draw white stroke with 50% transparency
+                    drawCircle(
+                        color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.5f),
+                        radius = radius,
+                        center = center,
+                        style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                // White text on top with 50% transparency
+                Text(
+                    text = currentLayer.toString(),
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White.copy(alpha = 0.5f)
+                    ),
+                    textAlign = TextAlign.Center
+                )
             }
         }
     }
@@ -251,10 +361,10 @@ fun KeyView(
     } else {
         currentLayer.toString()
     }
-    
+
     // Get the display label for current layer
     val label = key.displayLabels[currentLayerName] ?: key.layerCodes[currentLayerName]?.split(" ")?.lastOrNull() ?: "?"
-    
+
     // Determine key color based on function type (BS, MT, LT, etc.)
     val keyFunction = key.layerCodes[currentLayerName]?.split(" ")?.firstOrNull() ?: ""
     val keyColor = when(keyFunction) {
@@ -264,7 +374,7 @@ fun KeyView(
         "FT" -> MaterialTheme.colorScheme.secondaryContainer
         else -> key.color ?: MaterialTheme.colorScheme.surface
     }
-    
+
     Card(
         modifier = modifier
             .clickable { onClick() },
@@ -297,6 +407,7 @@ fun KeyView(
 fun KeyConfigDialog(
     key: KeyboardKey,
     totalLayers: Int,
+    currentLayer: Int = 0,
     onDismiss: () -> Unit,
     onUpdateKey: (KeyboardKey, Int, String) -> Unit
 ) {
@@ -306,36 +417,37 @@ fun KeyConfigDialog(
     } else {
         key.layerCodes.keys.toList()
     }
-    
-    var selectedLayerIndex by remember { mutableStateOf(0) }
+
+    var selectedLayerIndex by remember { mutableStateOf(currentLayer) }
     val currentLayerName = if (selectedLayerIndex < layerNames.size) layerNames[selectedLayerIndex] else selectedLayerIndex.toString()
-    
+
     // Store the current keycode for editing
-    var currentKeycode by remember { 
+    var currentKeycode by remember {
         mutableStateOf(key.layerCodes[currentLayerName] ?: "")
     }
-    
+
     // Parse the current keycode into components (type and arguments)
     var keycodeType by remember { mutableStateOf("") }
     var keycodeArgs by remember { mutableStateOf(listOf<String>()) }
-    
+
     // Get available keycode types from the KeycodeParser
     val keycodeTypes = KeycodeParser.getKeycodeTypes()
-    
+
     // Only show this dialog when keycode data is initialized
     val isKeycodeDataInitialized = KeycodeParser.isInitialized()
-    
+
     // Initialize keycode components from current value
     LaunchedEffect(key, selectedLayerIndex, currentLayerName) {
         val code = key.layerCodes[currentLayerName] ?: ""
         currentKeycode = code
-        
+
         // Parse the keycode using the parser
         val (type, args) = KeycodeParser.parseKeycode(code)
         keycodeType = type
         keycodeArgs = args
+        // No immediate update here, as this is an initial load
     }
-    
+
     // Function to update the current keycode based on type and args
     val updateCurrentKeycode = {
         val newKeycode = if (keycodeArgs.isEmpty()) {
@@ -344,6 +456,8 @@ fun KeyConfigDialog(
             "$keycodeType ${keycodeArgs.joinToString(" ")}"
         }
         currentKeycode = newKeycode
+        // Immediately call onUpdateKey when the keycode is internally updated
+        onUpdateKey(key, selectedLayerIndex, newKeycode)
     }
 
     Dialog(
@@ -354,11 +468,11 @@ fun KeyConfigDialog(
             color = MaterialTheme.colorScheme.surface,
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.9f)
+                .fillMaxHeight(0.618f)
         ) {
             Column(
                 modifier = Modifier
-                    .padding(16.dp)
+                    .padding(12.dp)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -367,9 +481,9 @@ fun KeyConfigDialog(
                     text = "Configure Key at Row ${key.row}, Column ${key.column}",
                     style = MaterialTheme.typography.titleMedium,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(bottom = 16.dp)
+                    modifier = Modifier.padding(bottom = 12.dp)
                 )
-                
+
                 if (!isKeycodeDataInitialized) {
                     // Show a message if keycode data isn't loaded yet
                     Text(
@@ -383,18 +497,18 @@ fun KeyConfigDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 16.dp),
+                            .padding(bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "Layer: ",
-                            style = MaterialTheme.typography.bodyLarge
+                            style = MaterialTheme.typography.bodyMedium
                         )
-                        
+
                         for (i in 0 until totalLayers) {
                             Button(
-                                onClick = { 
-                                    selectedLayerIndex = i 
+                                onClick = {
+                                    selectedLayerIndex = i
                                 },
                                 colors = if (selectedLayerIndex == i) {
                                     ButtonDefaults.buttonColors(
@@ -405,343 +519,429 @@ fun KeyConfigDialog(
                                         containerColor = MaterialTheme.colorScheme.surfaceVariant
                                     )
                                 },
-                                modifier = Modifier.padding(horizontal = 4.dp)
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text(i.toString())
+                                Text(i.toString(), style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
-                    
+
                     // Current keycode preview
                     OutlinedTextField(
                         value = currentKeycode,
-                        onValueChange = { 
-                            currentKeycode = it
-                            
-                            // Try to parse the new value
-                            val (type, args) = KeycodeParser.parseKeycode(it)
-                            keycodeType = type 
-                            keycodeArgs = args
-                        },
+                        onValueChange = { }, // Read-only
+                        readOnly = true,
                         label = { Text("Current Keycode") },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 16.dp)
+                            .padding(bottom = 12.dp)
                     )
-                    
-                    // Keycode type selector
-                    Text(
-                        text = "Keycode Type:",
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier
-                            .align(Alignment.Start)
-                            .padding(bottom = 8.dp)
-                    )
-                    
-                    LazyRow(
+
+                    // Keycode type selector with dropdown menu
+                    var typeExpanded by remember { mutableStateOf(false) }
+                    val availableKeycodeTypes = keycodeTypes // Use all types
+
+                    ExposedDropdownMenuBox(
+                        expanded = typeExpanded,
+                        onExpandedChange = { typeExpanded = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(bottom = 12.dp)
                     ) {
-                        items(keycodeTypes) { type ->
-                            FilterChip(
-                                selected = keycodeType == type,
-                                onClick = { 
-                                    keycodeType = type
-                                    
-                                    // Reset arguments based on the type's requirements
-                                    val requiredArgTypes = KeycodeParser.getArgTypesForKeycode(type)
-                                    
-                                    // Initialize with default values for each arg type
-                                    keycodeArgs = requiredArgTypes.map { argType ->
-                                        val options = KeycodeParser.getOptionsForArgType(argType)
-                                        options.firstOrNull() ?: ""
-                                    }
-                                    
-                                    updateCurrentKeycode()
-                                },
-                                label = { Text(type) }
-                            )
+                        OutlinedTextField(
+                            value = keycodeType,
+                            onValueChange = { }, // Read-only
+                            label = { Text("Keycode Type") },
+                            readOnly = true,
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = typeExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor()
+                        )
+
+                        ExposedDropdownMenu(
+                            expanded = typeExpanded,
+                            onDismissRequest = { typeExpanded = false },
+                            modifier = Modifier.heightIn(max = 300.dp)
+                        ) {
+                            // Options
+                            availableKeycodeTypes.forEach { type -> // Use availableKeycodeTypes
+                                DropdownMenuItem(
+                                    text = { Text(type) },
+                                    onClick = {
+                                        keycodeType = type
+
+                                        val requiredArgTypes = KeycodeParser.getArgTypesForKeycode(type)
+                                        keycodeArgs = requiredArgTypes.map { argType ->
+                                            val options = KeycodeParser.getOptionsForArgType(argType)
+                                            options.firstOrNull() ?: ""
+                                        }
+
+                                        updateCurrentKeycode()
+                                        typeExpanded = false
+                                    },
+                                    contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                )
+                            }
                         }
                     }
-                    
+
                     // Get the argument types needed for the selected keycode type
                     val argTypes = KeycodeParser.getArgTypesForKeycode(keycodeType)
-                    
+
                     // Arguments UI based on keycode type
                     if (argTypes.isNotEmpty()) {
-                        Text(
-                            text = "Keycode Arguments:",
-                            style = MaterialTheme.typography.bodyLarge,
-                            modifier = Modifier
-                                .align(Alignment.Start)
-                                .padding(bottom = 8.dp)
-                        )
-                        
                         // Make sure we have enough args for all arg types
                         while (keycodeArgs.size < argTypes.size) {
                             val argType = argTypes[keycodeArgs.size]
                             val options = KeycodeParser.getOptionsForArgType(argType)
-                            keycodeArgs = keycodeArgs + (options.firstOrNull() ?: "")
+                            val defaultArg = options.firstOrNull() ?: ""
+                            keycodeArgs = keycodeArgs + defaultArg
+                            // If we add a default arg, we should update the keycode
+                            if (argTypes.size == keycodeArgs.size) { // Update only when all default args are set
+                                updateCurrentKeycode()
+                            }
                         }
-                        
+
                         // UI for each argument type
                         argTypes.forEachIndexed { index, argType ->
                             val currentArg = if (index < keycodeArgs.size) keycodeArgs[index] else ""
-                            
+
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 16.dp)
+                                    .padding(bottom = 6.dp)
                             ) {
-                                Text(
-                                    text = "Argument ${index + 1}: $argType",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.padding(bottom = 8.dp)
-                                )
-                                
                                 when (argType) {
                                     "basic_code" -> {
-                                        // Basic keycode selector
                                         val basicKeycodes = KeycodeParser.getBasicKeycodes()
-                                        
-                                        // Allow manual input for advanced users
-                                        OutlinedTextField(
-                                            value = currentArg,
-                                            onValueChange = { 
-                                                val newArgs = keycodeArgs.toMutableList()
-                                                if (index < newArgs.size) {
-                                                    newArgs[index] = it
-                                                } else {
-                                                    newArgs.add(it)
-                                                }
-                                                keycodeArgs = newArgs
-                                                updateCurrentKeycode()
-                                            },
-                                            label = { Text("Basic Keycode") },
+                                        var expanded by remember { mutableStateOf(false) }
+
+                                        ExposedDropdownMenuBox(
+                                            expanded = expanded,
+                                            onExpandedChange = { expanded = it },
                                             modifier = Modifier.fillMaxWidth()
-                                        )
-                                        
-                                        // Show common options in a scrollable row
-                                        Text(
-                                            text = "Common Options:",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.padding(vertical = 4.dp)
-                                        )
-                                        
-                                        val commonKeycodes = basicKeycodes.take(20) // First 20 for common options
-                                        FlowRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            commonKeycodes.forEach { code ->
-                                                FilterChip(
-                                                    selected = currentArg == code,
-                                                    onClick = { 
-                                                        val newArgs = keycodeArgs.toMutableList()
-                                                        if (index < newArgs.size) {
-                                                            newArgs[index] = code
-                                                        } else {
-                                                            newArgs.add(code)
-                                                        }
-                                                        keycodeArgs = newArgs
-                                                        updateCurrentKeycode()
-                                                    },
-                                                    label = { Text(code) }
-                                                )
+                                            OutlinedTextField(
+                                                value = currentArg, // Display the actual selected argument
+                                                onValueChange = { }, // Read-only
+                                                label = { Text("Basic Keycode") },
+                                                readOnly = true,
+                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .menuAnchor()
+                                            )
+
+                                            ExposedDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                                modifier = Modifier.heightIn(max = 300.dp)
+                                            ) {
+                                                // Options
+                                                basicKeycodes.forEach { option ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(option) },
+                                                        onClick = {
+                                                            val newArgs = keycodeArgs.toMutableList()
+                                                            if (index < newArgs.size) {
+                                                                newArgs[index] = option
+                                                            } else {
+                                                                newArgs.add(option)
+                                                            }
+                                                            keycodeArgs = newArgs
+                                                            updateCurrentKeycode()
+                                                            expanded = false
+                                                        },
+                                                        contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                     "mod_bits" -> {
                                         // Modifier bits are special - they can be combined with |
                                         val modBits = KeycodeParser.getModBits()
-                                        
+
                                         // Current selected mods
-                                        val selectedMods = currentArg.split("|")
-                                        
-                                        FlowRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        var selectedMods by remember { mutableStateOf(currentArg.split("|").filter { it.isNotEmpty() }.toSet()) }
+
+                                        Text(
+                                            text = "Selected: ${selectedMods.joinToString(" | ")}",
+                                            modifier = Modifier.padding(bottom = 8.dp)
+                                        )
+
+                                        // Use a dropdown menu for mod selection
+                                        var expanded by remember { mutableStateOf(false) }
+
+                                        ExposedDropdownMenuBox(
+                                            expanded = expanded,
+                                            onExpandedChange = { expanded = it },
+                                            modifier = Modifier.fillMaxWidth()
                                         ) {
-                                            modBits.forEach { mod ->
-                                                FilterChip(
-                                                    selected = selectedMods.contains(mod),
-                                                    onClick = { 
-                                                        // Toggle the modifier bit
-                                                        val newSelectedMods = selectedMods.toMutableList()
-                                                        
-                                                        if (newSelectedMods.contains(mod)) {
-                                                            newSelectedMods.remove(mod)
-                                                        } else {
-                                                            newSelectedMods.add(mod)
+                                            OutlinedTextField(
+                                                value = selectedMods.joinToString(" | "),
+                                                onValueChange = {}, // Read-only
+                                                label = { Text("Modifier Bits") },
+                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .menuAnchor()
+                                            )
+
+                                            ExposedDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                                modifier = Modifier.heightIn(max = 300.dp)
+                                            ) {
+                                                modBits.forEach { mod ->
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                Text(mod)
+                                                                if (selectedMods.contains(mod)) {
+                                                                    Spacer(Modifier.weight(1f))
+                                                                    Text("✓", color = MaterialTheme.colorScheme.primary)
+                                                                }
+                                                            }
+                                                        },
+                                                        onClick = {
+                                                            val newSelectedMods = selectedMods.toMutableSet()
+                                                            if (newSelectedMods.contains(mod)) {
+                                                                newSelectedMods.remove(mod)
+                                                            } else {
+                                                                newSelectedMods.add(mod)
+                                                            }
+                                                            selectedMods = newSelectedMods
+
+                                                            // Update keycodeArgs and then the main keycode
+                                                            val newArgs = keycodeArgs.toMutableList()
+                                                            if (index < newArgs.size) {
+                                                                newArgs[index] = selectedMods.joinToString("|")
+                                                            } else {
+                                                                newArgs.add(selectedMods.joinToString("|"))
+                                                            }
+                                                            keycodeArgs = newArgs
+                                                            updateCurrentKeycode() // This will now call onUpdateKey
+                                                            // Do not close dropdown on item click for multi-select
                                                         }
-                                                        
-                                                        val newArg = if (newSelectedMods.isEmpty()) {
-                                                            modBits.firstOrNull() ?: ""
-                                                        } else {
-                                                            newSelectedMods.joinToString("|")
-                                                        }
-                                                        
+                                                    )
+                                                }
+                                                // Add a "Done" button to close the multi-select dropdown
+                                                DropdownMenuItem(
+                                                    text = { Text("Done", textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) },
+                                                    onClick = {
+                                                        expanded = false
+                                                        // Ensure final update when "Done" is clicked
+                                                        val finalModString = selectedMods.joinToString("|")
                                                         val newArgs = keycodeArgs.toMutableList()
                                                         if (index < newArgs.size) {
-                                                            newArgs[index] = newArg
+                                                            newArgs[index] = finalModString
                                                         } else {
-                                                            newArgs.add(newArg)
+                                                            newArgs.add(finalModString)
                                                         }
                                                         keycodeArgs = newArgs
                                                         updateCurrentKeycode()
                                                     },
-                                                    label = { Text(mod) }
+                                                    contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
                                                 )
                                             }
                                         }
                                     }
                                     "layer_num" -> {
-                                        // Layer number selector using chips
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        val layerOptions = (0 until totalLayers).map { it.toString() }
+                                        var expanded by remember { mutableStateOf(false) }
+
+                                        ExposedDropdownMenuBox(
+                                            expanded = expanded,
+                                            onExpandedChange = { expanded = it },
+                                            modifier = Modifier.fillMaxWidth()
                                         ) {
-                                            for (i in 0 until KeycodeParser.getLayerCount()) {
-                                                FilterChip(
-                                                    selected = currentArg == i.toString(),
-                                                    onClick = {
-                                                        val newArgs = keycodeArgs.toMutableList()
-                                                        if (index < newArgs.size) {
-                                                            newArgs[index] = i.toString()
-                                                        } else {
-                                                            newArgs.add(i.toString())
-                                                        }
-                                                        keycodeArgs = newArgs
-                                                        updateCurrentKeycode()
-                                                    },
-                                                    label = { Text(i.toString()) }
-                                                )
+                                            OutlinedTextField(
+                                                value = currentArg,
+                                                onValueChange = {}, // Read-only
+                                                readOnly = true,
+                                                label = { Text("Layer Number") },
+                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .menuAnchor()
+                                            )
+                                            ExposedDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                                modifier = Modifier.heightIn(max = 300.dp)
+                                            ) {
+                                                layerOptions.forEach { option ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(option) },
+                                                        onClick = {
+                                                            val newArgs = keycodeArgs.toMutableList()
+                                                            if (index < newArgs.size) {
+                                                                newArgs[index] = option
+                                                            } else {
+                                                                newArgs.add(option)
+                                                            }
+                                                            keycodeArgs = newArgs
+                                                            updateCurrentKeycode() // This will now call onUpdateKey
+                                                            expanded = false
+                                                        },
+                                                        contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                     "macro_code" -> {
-                                        // Macro code selector
                                         val macros = KeycodeParser.getMacros()
-                                        
-                                        OutlinedTextField(
-                                            value = currentArg,
-                                            onValueChange = { 
-                                                val newArgs = keycodeArgs.toMutableList()
-                                                if (index < newArgs.size) {
-                                                    newArgs[index] = it
-                                                } else {
-                                                    newArgs.add(it)
-                                                }
-                                                keycodeArgs = newArgs
-                                                updateCurrentKeycode()
-                                            },
-                                            label = { Text("Macro") },
+                                        var expanded by remember { mutableStateOf(false) }
+
+                                        ExposedDropdownMenuBox(
+                                            expanded = expanded,
+                                            onExpandedChange = { expanded = it },
                                             modifier = Modifier.fillMaxWidth()
-                                        )
-                                        
-                                        // Show grid of macros
-                                        FlowRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            macros.take(10).forEach { macro ->
-                                                FilterChip(
-                                                    selected = currentArg == macro,
-                                                    onClick = { 
-                                                        val newArgs = keycodeArgs.toMutableList()
-                                                        if (index < newArgs.size) {
-                                                            newArgs[index] = macro
-                                                        } else {
-                                                            newArgs.add(macro)
-                                                        }
-                                                        keycodeArgs = newArgs
-                                                        updateCurrentKeycode()
-                                                    },
-                                                    label = { Text(macro) }
-                                                )
+                                            OutlinedTextField(
+                                                value = currentArg, // Display the actual selected argument
+                                                onValueChange = { },
+                                                readOnly = true,
+                                                label = { Text("Macro") },
+                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .menuAnchor()
+                                            )
+
+                                            ExposedDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                                modifier = Modifier.heightIn(max = 300.dp)
+                                            ) {
+                                                // Options
+                                                macros.forEach { option ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(option) },
+                                                        onClick = {
+                                                            val newArgs = keycodeArgs.toMutableList()
+                                                            if (index < newArgs.size) {
+                                                                newArgs[index] = option
+                                                            } else {
+                                                                newArgs.add(option)
+                                                            }
+                                                            keycodeArgs = newArgs
+                                                            updateCurrentKeycode()
+                                                            expanded = false
+                                                        },
+                                                        contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                     "function_key_code" -> {
-                                        // Function key selector
                                         val functionKeys = KeycodeParser.getFunctionKeys()
-                                        
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        var expanded by remember { mutableStateOf(false) }
+
+                                        ExposedDropdownMenuBox(
+                                            expanded = expanded,
+                                            onExpandedChange = { expanded = it },
+                                            modifier = Modifier.fillMaxWidth()
                                         ) {
-                                            functionKeys.forEach { func ->
-                                                FilterChip(
-                                                    selected = currentArg == func,
-                                                    onClick = { 
-                                                        val newArgs = keycodeArgs.toMutableList()
-                                                        if (index < newArgs.size) {
-                                                            newArgs[index] = func
-                                                        } else {
-                                                            newArgs.add(func)
-                                                        }
-                                                        keycodeArgs = newArgs
-                                                        updateCurrentKeycode()
-                                                    },
-                                                    label = { Text(func) }
-                                                )
+                                            OutlinedTextField(
+                                                value = currentArg,
+                                                onValueChange = { },
+                                                readOnly = true,
+                                                label = { Text("Function Key") },
+                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .menuAnchor()
+                                            )
+
+                                            ExposedDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                                modifier = Modifier.heightIn(max = 300.dp)
+                                            ) {
+                                                // Options
+                                                functionKeys.forEach { option ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(option) },
+                                                        onClick = {
+                                                            val newArgs = keycodeArgs.toMutableList()
+                                                            if (index < newArgs.size) {
+                                                                newArgs[index] = option
+                                                            } else {
+                                                                newArgs.add(option)
+                                                            }
+                                                            keycodeArgs = newArgs
+                                                            updateCurrentKeycode()
+                                                            expanded = false
+                                                        },
+                                                        contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                                    )
+                                                }
                                             }
                                         }
                                     }
-                                    else -> {
-                                        // Generic text input for unknown arg types
-                                        OutlinedTextField(
-                                            value = currentArg,
-                                            onValueChange = { 
-                                                val newArgs = keycodeArgs.toMutableList()
-                                                if (index < newArgs.size) {
-                                                    newArgs[index] = it
-                                                } else {
-                                                    newArgs.add(it)
-                                                }
-                                                keycodeArgs = newArgs
-                                                updateCurrentKeycode()
-                                            },
-                                            label = { Text(argType) },
+                                    else -> { // Generic argument type
+                                        val options = KeycodeParser.getOptionsForArgType(argType)
+                                        var expanded by remember { mutableStateOf(false) }
+
+                                        ExposedDropdownMenuBox(
+                                            expanded = expanded,
+                                            onExpandedChange = { expanded = it },
                                             modifier = Modifier.fillMaxWidth()
-                                        )
+                                        ) {
+                                            OutlinedTextField(
+                                                value = currentArg,
+                                                onValueChange = { },
+                                                readOnly = true,
+                                                label = { Text("Value for $argType") },
+                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .menuAnchor()
+                                            )
+
+                                            ExposedDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                                modifier = Modifier.heightIn(max = 300.dp)
+                                            ) {
+                                                if (options.isNotEmpty()) {
+                                                    // Options
+                                                    options.forEach { option ->
+                                                        DropdownMenuItem(
+                                                            text = { Text(option) },
+                                                            onClick = {
+                                                                val newArgs = keycodeArgs.toMutableList()
+                                                                if (index < newArgs.size) {
+                                                                    newArgs[index] = option
+                                                                } else {
+                                                                    newArgs.add(option)
+                                                                }
+                                                                keycodeArgs = newArgs
+                                                                updateCurrentKeycode()
+                                                                expanded = false
+                                                            },
+                                                            contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                                        )
+                                                    }
+                                                } else {
+                                                    DropdownMenuItem(
+                                                        text = { Text("No options available for $argType") },
+                                                        onClick = { expanded = false },
+                                                        enabled = false,
+                                                        contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-                    
-                    // Action buttons
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        Button(
-                            onClick = onDismiss,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        ) {
-                            Text("Cancel")
-                        }
-                        
-                        Button(
-                            onClick = {
-                                // Update the key code for the current layer
-                                onUpdateKey(key, selectedLayerIndex, currentKeycode)
-                                onDismiss()
-                            }
-                        ) {
-                            Text("Save")
                         }
                     }
                 }

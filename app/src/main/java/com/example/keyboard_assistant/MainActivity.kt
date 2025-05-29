@@ -46,7 +46,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val TAG = "MainActivity"
     private val viewModel: MainViewModel by viewModels()
-    
+
     // Permission launcher
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -60,7 +60,7 @@ class MainActivity : ComponentActivity() {
             Log.e(TAG, "Permissions denied: ${permissions.entries}")
         }
     }
-    
+
     // Bluetooth bond state change receiver
     private val bondStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -72,42 +72,42 @@ class MainActivity : ComponentActivity() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                 }
-                
+
                 val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                 val previousBondState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
-                
+
                 Log.d(TAG, "Bond state changed from $previousBondState to $bondState for device: ${device?.address}")
-                
+
                 // Forward bond state changes to the BleService
                 viewModel.handleBondStateChanged(device, bondState)
             }
         }
     }
-    
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        
+
         // Register for bond state changes
         val bondFilter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         registerReceiver(bondStateReceiver, bondFilter)
-        
+
         setContent {
             KeyboardAssistantTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     SimplifiedMainScreen(
                         viewModel = viewModel,
-                        onSyncClick = { 
+                        onSyncClick = {
                             Log.d(TAG, "onSyncClick triggered")
-                            requestBlePermissions() 
+                            requestBlePermissions()
                         },
-                        onLongPressSyncButton = { 
+                        onLongPressSyncButton = {
                             Log.d(TAG, "onLongPressSyncButton triggered")
-                            viewModel.showDeviceSelectionDialog() 
+                            viewModel.showDeviceSelectionDialog()
                         },
                         modifier = Modifier.padding(innerPadding)
                     )
-                    
+
                     // Device Selection Dialog
                     if (viewModel.showDeviceSelectionDialog.collectAsState().value) {
                         DeviceSelectionDialog(
@@ -119,15 +119,17 @@ class MainActivity : ComponentActivity() {
                             onDismiss = { viewModel.hideDeviceSelectionDialog() }
                         )
                     }
-                    
+
                     // Key Configuration Dialog
                     val selectedKey by viewModel.selectedKey.collectAsState()
                     val totalLayers by viewModel.totalLayers.collectAsState()
-                    
+                    val currentLayer by viewModel.currentLayer.collectAsState()
+
                     if (selectedKey != null) {
                         KeyConfigDialog(
                             key = selectedKey!!,
                             totalLayers = totalLayers,
+                            currentLayer = currentLayer,
                             onDismiss = { viewModel.selectKey(null) },
                             onUpdateKey = { key, layer, code ->
                                 viewModel.updateKeyCode(key, layer, code)
@@ -138,7 +140,7 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    
+
     override fun onDestroy() {
         super.onDestroy()
         // Unregister receiver to prevent leaks
@@ -147,11 +149,11 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             Log.e(TAG, "Error unregistering receiver: ${e.message}")
         }
-        
+
         // Make sure to disconnect when the activity is destroyed
         viewModel.disconnect()
     }
-    
+
     private fun requestBlePermissions() {
         val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
@@ -164,7 +166,7 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.ACCESS_FINE_LOCATION
             )
         }
-        
+
         requestPermissionLauncher.launch(permissions)
     }
 }
@@ -181,12 +183,12 @@ fun SimplifiedMainScreen(
     val totalLayers by viewModel.totalLayers.collectAsState()
     val syncTargetDevice by viewModel.syncTargetDevice.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
-    
+
     val coroutineScope = rememberCoroutineScope()
-    
+
     // Track long press state
     var isLongPressing by remember { mutableStateOf(false) }
-    
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -207,7 +209,7 @@ fun SimplifiedMainScreen(
                 onKeyClick = { viewModel.selectKey(it) },
                 modifier = Modifier.fillMaxSize()
             )
-            
+
             // Show modified keys counter if any keys have been modified
             if (keyboardState.modifiedKeysCount > 0) {
                 Badge(
@@ -220,15 +222,15 @@ fun SimplifiedMainScreen(
                 }
             }
         }
-        
+
         Spacer(modifier = Modifier.height(16.dp))
-        
+
         // Sync button at the bottom
         SyncButton(
             syncStatus = keyboardState.syncStatus,
             isConnected = connectionStatus == "Connected",
             hasSyncTarget = syncTargetDevice != null,
-            onClick = { 
+            onClick = {
                 Log.d("MainActivity", "SyncButton onClick called")
                 viewModel.syncKeyboard()
             },
@@ -242,17 +244,47 @@ fun SimplifiedMainScreen(
                 .fillMaxWidth()
                 .height(60.dp)
         )
-        
-        // Optional: Small status text
+
+        // Status text - shows detailed information only when syncing or error
         Text(
             text = when {
-                syncTargetDevice == null -> "Tap to select a keyboard"
-                connectionStatus == "Disconnected" && keyboardState.syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
-                keyboardState.syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
-                keyboardState.syncStatus == SyncStatus.NOT_SYNCED -> "Tap to sync with keyboard"
-                keyboardState.syncStatus == SyncStatus.SYNCING -> "Syncing..."
-                keyboardState.syncStatus == SyncStatus.SYNCED -> "Synced"
-                else -> "Sync failed, tap to retry"
+                // Show detailed connection state information during sync operations
+                keyboardState.syncStatus == SyncStatus.SYNCING -> {
+                    when (keyboardState.bleConnectionState) {
+                        is BleConnectionState.Connecting -> {
+                            "Connecting to ${(keyboardState.bleConnectionState as BleConnectionState.Connecting).deviceAddress.takeLast(8)}..."
+                        }
+                        is BleConnectionState.DiscoveringServices -> {
+                            "Discovering services..."
+                        }
+                        is BleConnectionState.ReadingLayoutData -> {
+                            val state = keyboardState.bleConnectionState as BleConnectionState.ReadingLayoutData
+                            "Reading layout data... (${state.bytesRead} bytes)"
+                        }
+                        is BleConnectionState.ReadingKeycodeData -> {
+                            val state = keyboardState.bleConnectionState as BleConnectionState.ReadingKeycodeData
+                            "Reading keycode data... (${state.bytesRead} bytes)"
+                        }
+                        is BleConnectionState.UpdatingLayout -> {
+                            val state = keyboardState.bleConnectionState as BleConnectionState.UpdatingLayout
+                            "Updating layout... (${state.currentChunk}/${state.totalChunks})"
+                        }
+                        else -> "Syncing..."
+                    }
+                }
+
+                // Show error information
+                keyboardState.syncStatus == SyncStatus.ERROR -> {
+                    if (keyboardState.bleConnectionState is BleConnectionState.Error) {
+                        val state = keyboardState.bleConnectionState as BleConnectionState.Error
+                        state.message
+                    } else {
+                        "Sync failed, tap to retry"
+                    }
+                }
+
+                // All other states show blank text - sync button provides the status
+                else -> ""
             },
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -281,7 +313,7 @@ fun SyncButton(
         },
         label = "syncButtonColor"
     )
-    
+
     val contentColor by animateColorAsState(
         targetValue = when (syncStatus) {
             SyncStatus.SYNCED -> Color.White
@@ -290,7 +322,7 @@ fun SyncButton(
         },
         label = "syncContentColor"
     )
-    
+
     // Use Surface with combinedClickable modifier to handle both click types
     Surface(
         modifier = modifier
@@ -305,7 +337,7 @@ fun SyncButton(
                             onPressEnded()
                         }
                     },
-                    onTap = { 
+                    onTap = {
                         Log.d("SyncButton", "Tap detected")
                         onClick()
                     },
@@ -331,9 +363,9 @@ fun SyncButton(
                 tint = contentColor,
                 modifier = Modifier.size(24.dp)
             )
-            
+
             Spacer(modifier = Modifier.width(8.dp))
-            
+
             Text(
                 text = when {
                     !hasSyncTarget -> "Select Keyboard"
@@ -373,16 +405,16 @@ fun DeviceSelectionDialog(
                     style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.padding(bottom = 16.dp)
                 )
-                
+
                 Button(
                     onClick = if (isScanning) onStopScanClick else onStartScanClick,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(if (isScanning) "Stop Scan" else "Scan for Keyboards")
                 }
-                
+
                 Spacer(modifier = Modifier.height(8.dp))
-                
+
                 if (devices.isEmpty()) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -422,9 +454,9 @@ fun DeviceSelectionDialog(
                         }
                     }
                 }
-                
+
                 Spacer(modifier = Modifier.height(8.dp))
-                
+
                 Button(
                     onClick = onDismiss,
                     modifier = Modifier.align(Alignment.End)
