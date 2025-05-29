@@ -444,10 +444,13 @@ class BleService(private val context: Context) {
                         updateChunks.clear()
                         currentUpdateChunkIndex = 0
 
-                        // Refresh layout data by reading the characteristic again
-                        Log.d(TAG, "Layout update complete, refreshing layout data...")
-                        characteristicReadQueue.add(layoutUuid)
-                        startNextRead()
+                        // Add 500ms delay before refreshing layout data
+                        Log.d(TAG, "Layout update complete, waiting 500ms before refreshing layout data...")
+                        handler.postDelayed({
+                            Log.d(TAG, "Starting layout data refresh after delay...")
+                            characteristicReadQueue.add(layoutUuid)
+                            startNextRead()
+                        }, 500)
                     }
                 }
                 // Check if this was an offset write before a read
