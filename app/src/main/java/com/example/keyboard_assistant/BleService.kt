@@ -422,9 +422,11 @@ class BleService(private val context: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 // Check if this is a layout update chunk
                 if (characteristic.uuid == layoutUpdateUuid) {
+                    Log.d(TAG, "Layout update chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size} write successful")
                     // Send next chunk if available
                     if (currentUpdateChunkIndex < updateChunks.size - 1) {
                         currentUpdateChunkIndex++
+                        Log.d(TAG, "Moving to next chunk: ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
 
                         // Update the state with current chunk information
                         _connectionState.value = BleConnectionState.UpdatingLayout(
@@ -437,11 +439,13 @@ class BleService(private val context: Context) {
                         sendNextUpdateChunk(gatt, characteristic)
                     } else {
                         // All chunks sent successfully
+                        Log.d(TAG, "All layout update chunks sent successfully!")
                         layoutUpdateData = null
                         updateChunks.clear()
                         currentUpdateChunkIndex = 0
 
                         // Refresh layout data by reading the characteristic again
+                        Log.d(TAG, "Layout update complete, refreshing layout data...")
                         characteristicReadQueue.add(layoutUuid)
                         startNextRead()
                     }
@@ -819,36 +823,44 @@ class BleService(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     fun sendLayoutUpdate(layoutJson: String) {
+        Log.d(TAG, "sendLayoutUpdate called with ${layoutJson.length} bytes of data")
         val deviceAddress = getCurrentDeviceAddress()
         if (deviceAddress == null) {
+            Log.e(TAG, "sendLayoutUpdate failed: Not connected")
             _connectionState.value = BleConnectionState.Error("Not connected")
             return
         }
 
+        Log.d(TAG, "Setting layoutUpdateData and preparing chunks...")
         layoutUpdateData = layoutJson
 
         // Check if we're connected
         val gatt = bluetoothGatt
         if (gatt == null) {
+            Log.e(TAG, "sendLayoutUpdate failed: GATT is null")
             _connectionState.value = BleConnectionState.Error("Not connected")
             return
         }
 
         val service = gatt.getService(serviceUuid)
         if (service == null) {
+            Log.e(TAG, "sendLayoutUpdate failed: Service not found")
             _connectionState.value = BleConnectionState.Error("Service not found")
             return
         }
 
         val layoutUpdateChar = service.getCharacteristic(layoutUpdateUuid)
         if (layoutUpdateChar == null) {
+            Log.e(TAG, "sendLayoutUpdate failed: Update characteristic not found")
             _connectionState.value = BleConnectionState.Error("Update characteristic not found")
             return
         }
 
+        Log.d(TAG, "All checks passed, preparing update chunks...")
         // Prepare the layout data in chunks for sending
         prepareUpdateChunks(layoutJson)
 
+        Log.d(TAG, "Starting to send ${updateChunks.size} chunks...")
         // Send the first chunk
         sendLayoutUpdateChunks(gatt, layoutUpdateChar)
     }
@@ -862,6 +874,7 @@ class BleService(private val context: Context) {
         currentUpdateChunkIndex = 0
 
         val chunkSize = 512 // Match with MTU size
+        Log.d(TAG, "Preparing update chunks: ${data.size} bytes total, ${chunkSize} bytes per chunk")
 
         var offset = 0
         while (offset < data.size) {
@@ -874,6 +887,8 @@ class BleService(private val context: Context) {
             updateChunks.add(chunk)
             offset += currentChunkSize
         }
+
+        Log.d(TAG, "Created ${updateChunks.size} chunks for update")
     }
 
     /**
@@ -884,10 +899,12 @@ class BleService(private val context: Context) {
         val deviceAddress = gatt.device.address
 
         if (updateChunks.isEmpty()) {
+            Log.e(TAG, "sendLayoutUpdateChunks failed: No update data")
             _connectionState.value = BleConnectionState.Error("No update data")
             return
         }
 
+        Log.d(TAG, "Starting to send ${updateChunks.size} layout update chunks")
         // Start with the first chunk
         currentUpdateChunkIndex = 0
         _connectionState.value = BleConnectionState.UpdatingLayout(
@@ -907,10 +924,12 @@ class BleService(private val context: Context) {
         val deviceAddress = gatt.device.address
 
         if (currentUpdateChunkIndex >= updateChunks.size) {
+            Log.w(TAG, "sendNextUpdateChunk called but currentUpdateChunkIndex >= updateChunks.size")
             return
         }
 
         val chunk = updateChunks[currentUpdateChunkIndex]
+        Log.d(TAG, "Sending chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size} (${chunk.size} bytes)")
 
         // Update state with current chunk information
         _connectionState.value = BleConnectionState.UpdatingLayout(
@@ -930,6 +949,7 @@ class BleService(private val context: Context) {
             )
             // In Android 13+, writeCharacteristic returns an int status code
             writeSuccess = (writeResult == 0) // 0 is GATT_SUCCESS
+            Log.d(TAG, "Android 13+ writeCharacteristic result: $writeResult")
         } else {
             // For older Android versions, use the deprecated method
             @Suppress("DEPRECATION")
@@ -937,10 +957,14 @@ class BleService(private val context: Context) {
 
             @Suppress("DEPRECATION")
             writeSuccess = gatt.writeCharacteristic(characteristic)
+            Log.d(TAG, "Legacy writeCharacteristic result: $writeSuccess")
         }
 
         if (!writeSuccess) {
+            Log.e(TAG, "Failed to write chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
             _connectionState.value = BleConnectionState.Error("Failed to send layout update")
+        } else {
+            Log.d(TAG, "Successfully initiated write for chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
         }
     }
 

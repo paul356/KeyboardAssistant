@@ -124,10 +124,12 @@ class MainActivity : ComponentActivity() {
                     val selectedKey by viewModel.selectedKey.collectAsState()
                     val totalLayers by viewModel.totalLayers.collectAsState()
                     val currentLayer by viewModel.currentLayer.collectAsState()
+                    val keyboardState by viewModel.keyboardState.collectAsState()
 
                     if (selectedKey != null) {
                         KeyConfigDialog(
                             key = selectedKey!!,
+                            keyboardLayout = keyboardState.keyboardLayout,
                             totalLayers = totalLayers,
                             currentLayer = currentLayer,
                             onDismiss = { viewModel.selectKey(null) },
@@ -182,7 +184,6 @@ fun SimplifiedMainScreen(
     val currentLayer by viewModel.currentLayer.collectAsState()
     val totalLayers by viewModel.totalLayers.collectAsState()
     val syncTargetDevice by viewModel.syncTargetDevice.collectAsState()
-    val connectionStatus by viewModel.connectionStatus.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -209,18 +210,6 @@ fun SimplifiedMainScreen(
                 onKeyClick = { viewModel.selectKey(it) },
                 modifier = Modifier.fillMaxSize()
             )
-
-            // Show modified keys counter if any keys have been modified
-            if (keyboardState.modifiedKeysCount > 0) {
-                Badge(
-                    containerColor = MaterialTheme.colorScheme.tertiary,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                ) {
-                    Text("${keyboardState.modifiedKeysCount}", color = MaterialTheme.colorScheme.onTertiary)
-                }
-            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -228,7 +217,7 @@ fun SimplifiedMainScreen(
         // Sync button at the bottom
         SyncButton(
             syncStatus = keyboardState.syncStatus,
-            isConnected = connectionStatus == "Connected",
+            isConnected = keyboardState.bleConnectionState is BleConnectionState.Connected,
             hasSyncTarget = syncTargetDevice != null,
             onClick = {
                 Log.d("MainActivity", "SyncButton onClick called")
@@ -283,8 +272,14 @@ fun SimplifiedMainScreen(
                     }
                 }
 
-                // All other states show blank text - sync button provides the status
-                else -> ""
+                // Show modified keys count when not syncing or in error
+                else -> {
+                    if (keyboardState.modifiedKeysCount > 0) {
+                        "${keyboardState.modifiedKeysCount} key${if (keyboardState.modifiedKeysCount == 1) "" else "s"} modified"
+                    } else {
+                        ""
+                    }
+                }
             },
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

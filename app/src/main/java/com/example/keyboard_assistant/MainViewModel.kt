@@ -45,10 +45,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showDeviceSelectionDialog = MutableStateFlow(false)
     val showDeviceSelectionDialog = _showDeviceSelectionDialog.asStateFlow()
 
-    // Maintain backward compatibility with existing UI components
-    private val _connectionStatus = MutableStateFlow("Disconnected")
-    val connectionStatus = _connectionStatus.asStateFlow()
-
     private val _isScanning = MutableStateFlow(false)
     val isScanning = _isScanning.asStateFlow()
 
@@ -66,7 +62,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Update UI state
                 when (state) {
                     is BleConnectionState.Disconnected -> {
-                        _connectionStatus.value = "Disconnected"
                         _keyboardState.value = KeyboardState(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.INIT
@@ -74,7 +69,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.Scanning -> {
-                        _connectionStatus.value = "Scanning..."
                         _isScanning.value = true
                         _discoveredDevices.value = state.devices
                         _keyboardState.value = _keyboardState.value.copy(
@@ -83,7 +77,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.Connecting -> {
-                        _connectionStatus.value = "Connecting to ${state.deviceName}..."
                         _isScanning.value = false
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
@@ -92,7 +85,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.DiscoveringServices -> {
-                        _connectionStatus.value = "Discovering services on ${state.deviceName}..."
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.SYNCING
@@ -100,7 +92,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.ReadingLayoutData -> {
-                        _connectionStatus.value = "Reading layout data from ${state.deviceName}... (${state.bytesRead} bytes)"
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.SYNCING
@@ -108,7 +99,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.ReadingKeycodeData -> {
-                        _connectionStatus.value = "Reading keycode data from ${state.deviceName}... (${state.bytesRead} bytes)"
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.SYNCING
@@ -116,8 +106,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.Connected -> {
-                        _connectionStatus.value = "Connected to ${state.deviceName}"
                         _isScanning.value = false
+
+                        // Update keyboard state with connected status FIRST
+                        _keyboardState.value = _keyboardState.value.copy(
+                            bleConnectionState = state
+                        )
 
                         // Process the layout and keycode data
                         if (state.layoutData != null && state.keycodesData != null) {
@@ -127,7 +121,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.UpdatingLayout -> {
-                        _connectionStatus.value = "Updating layout on ${state.deviceName} (${state.currentChunk}/${state.totalChunks})..."
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.SYNCING
@@ -135,7 +128,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is BleConnectionState.Error -> {
-                        _connectionStatus.value = state.message
                         _isScanning.value = false
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
@@ -210,28 +202,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Get the current keyboard layout
         val layout = _keyboardState.value.keyboardLayout ?: return
 
-        // Convert layer index to layer name
-        var layerName = layer.toString()
-        if (layer < layout.layerNames.size) {
-            layerName = layout.layerNames[layer]
-        }
-
-        // Check if the code is actually different
-        val isCodeDifferent = key.layerCodes[layerName] != code
+        // Check if the code is actually different (using layer index directly)
+        val isCodeDifferent = key.layerCodes[layer] != code
 
         // Create a new updated key
         val updatedLayerCodes = key.layerCodes.toMutableMap().apply {
-            this[layerName] = code
+            this[layer] = code
+        }
+
+        // Only update the display label for the specific layer that was changed
+        val updatedDisplayLabels = key.displayLabels.toMutableMap().apply {
+            val parts = code.split(" ")
+            val displayLabel = if (parts.size > 1) parts.last() else code
+            this[layer] = displayLabel
+        }
+
+        // Track which layer was modified
+        val updatedModifiedLayers = if (isCodeDifferent) {
+            key.modifiedLayers + layer
+        } else {
+            key.modifiedLayers
         }
 
         val updatedKey = key.copy(
             layerCodes = updatedLayerCodes,
-            displayLabels = updatedLayerCodes.mapValues {
-                val parts = it.value.split(" ")
-                if (parts.size > 1) parts.last() else it.value
-            },
-            // Mark as modified only if the code changed
-            isModified = isCodeDifferent
+            displayLabels = updatedDisplayLabels,
+            isModified = isCodeDifferent,
+            modifiedLayers = updatedModifiedLayers
         )
 
         // Update the keyboard layout with the new key
@@ -341,9 +338,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Sync the keyboard layout with the device
      */
     fun syncKeyboard() {
+        Log.d(TAG, "syncKeyboard() called")
         val targetDevice = _syncTargetDevice.value
 
         if (targetDevice == null) {
+            Log.d(TAG, "No target device set, showing device selection dialog")
             _showDeviceSelectionDialog.value = true
             return
         }
@@ -352,8 +351,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val currentState = _keyboardState.value
         val isConnected = currentState.bleConnectionState is BleConnectionState.Connected
 
+        Log.d(TAG, "Connection status: isConnected=$isConnected, modifiedKeysCount=${currentState.modifiedKeysCount}")
+        Log.d(TAG, "Current BLE connection state: ${currentState.bleConnectionState}")
+        Log.d(TAG, "BLE connection state type: ${currentState.bleConnectionState::class.simpleName}")
+
         if (!isConnected) {
             // Not connected, connect first
+            Log.d(TAG, "Not connected, attempting to connect to device: $targetDevice")
             connectToDevice(targetDevice)
             return
         }
@@ -362,7 +366,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (currentState.modifiedKeysCount > 0) {
             val layout = currentState.keyboardLayout
             if (layout != null) {
+                Log.d(TAG, "Found ${currentState.modifiedKeysCount} modified keys, generating layout JSON...")
                 val layoutJson = KeyboardLayoutParser.generateLayoutJson(layout)
+                Log.d(TAG, "Generated layout JSON: ${layoutJson.take(200)}...") // Log first 200 chars
+                Log.d(TAG, "Sending layout update to device...")
                 bleService.sendLayoutUpdate(layoutJson)
             }
             return

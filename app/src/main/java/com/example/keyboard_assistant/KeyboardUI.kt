@@ -154,9 +154,10 @@ fun KeyboardLayoutView(
                                     val width = keySize * key.width + keySpacing * (key.width - 1)
                                     val height = keySize * key.height + keySpacing * (key.height - 1)
 
+                                    // KeyView now uses layer index directly instead of layer name
                                     KeyView(
                                         key = key,
-                                        currentLayer = currentLayer,
+                                        currentLayerIndex = currentLayer,
                                         onClick = { onKeyClick(key) },
                                         modifier = Modifier.size(width = width, height = height)
                                     )
@@ -209,7 +210,7 @@ fun LayerSelector(
 
     // Auto-hide timer with restart capability
     var timerKey by remember { mutableStateOf(0) }
-    
+
     LaunchedEffect(isVisible, timerKey) {
         if (isVisible) {
             kotlinx.coroutines.delay(1000) // Hide after 1 seconds
@@ -240,7 +241,7 @@ fun LayerSelector(
 
                     // Spacer to position the layer selection below the always-visible indicator
                     Spacer(modifier = Modifier.height(27.dp)) // Height of the always-visible indicator
-                    
+
                     Spacer(modifier = Modifier.height(12.dp)) // Additional spacing
 
                     // Vertical slider for layer selection
@@ -259,7 +260,7 @@ fun LayerSelector(
                                 Box(
                                     modifier = Modifier
                                         .size(width = 27.dp, height = maxHeight / totalLayers)
-                                        .clickable { 
+                                        .clickable {
                                             onLayerChange(i)
                                             onVisibilityChange(true) // Show scrollbar when interacting
                                             timerKey++ // Restart the timer
@@ -275,7 +276,7 @@ fun LayerSelector(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = i.toString(),
+                                        text = "$i",
                                         style = MaterialTheme.typography.bodyMedium.copy(
                                             fontWeight = if (i == currentLayer) FontWeight.Bold else FontWeight.Normal
                                         ),
@@ -333,7 +334,7 @@ fun LayerSelector(
 
                 // White text on top with 50% transparency
                 Text(
-                    text = currentLayer.toString(),
+                    text = "$currentLayer",
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontWeight = FontWeight.Bold,
                         color = Color.White.copy(alpha = 0.5f)
@@ -351,22 +352,25 @@ fun LayerSelector(
 @Composable
 fun KeyView(
     key: KeyboardKey,
-    currentLayer: Int,
+    currentLayerIndex: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Convert the current layer integer to the layer name
-    val currentLayerName = if (currentLayer < key.layerCodes.size) {
-        key.layerCodes.keys.elementAtOrNull(currentLayer) ?: currentLayer.toString()
-    } else {
-        currentLayer.toString()
+    // Get the display label for current layer using layer index
+    val keyCode = key.layerCodes[currentLayerIndex]
+
+    // Log missing keyCode for debugging
+    if (keyCode == null) {
+        android.util.Log.w("KeyView",
+            "KeyCode not found for layer $currentLayerIndex at position (${key.row}, ${key.column}). " +
+            "Available layers: ${key.layerCodes.keys.joinToString(", ", "[", "]")}")
     }
 
-    // Get the display label for current layer
-    val label = key.displayLabels[currentLayerName] ?: key.layerCodes[currentLayerName]?.split(" ")?.lastOrNull() ?: "?"
+    val actualKeyCode = keyCode ?: ""
+    val label = key.displayLabels[currentLayerIndex] ?: actualKeyCode
 
     // Determine key color based on function type (BS, MT, LT, etc.)
-    val keyFunction = key.layerCodes[currentLayerName]?.split(" ")?.firstOrNull() ?: ""
+    val keyFunction = actualKeyCode.split(" ").firstOrNull() ?: ""
     val keyColor = when(keyFunction) {
         "BS" -> MaterialTheme.colorScheme.surface
         "MT" -> MaterialTheme.colorScheme.primaryContainer
@@ -406,24 +410,17 @@ fun KeyView(
 @Composable
 fun KeyConfigDialog(
     key: KeyboardKey,
+    keyboardLayout: KeyboardLayout?,
     totalLayers: Int,
     currentLayer: Int = 0,
     onDismiss: () -> Unit,
     onUpdateKey: (KeyboardKey, Int, String) -> Unit
 ) {
-    // Get the layer names from the key, or create default names if empty
-    val layerNames = if (key.layerCodes.isEmpty()) {
-        List(totalLayers) { it.toString() }
-    } else {
-        key.layerCodes.keys.toList()
-    }
-
     var selectedLayerIndex by remember { mutableStateOf(currentLayer) }
-    val currentLayerName = if (selectedLayerIndex < layerNames.size) layerNames[selectedLayerIndex] else selectedLayerIndex.toString()
 
     // Store the current keycode for editing
     var currentKeycode by remember {
-        mutableStateOf(key.layerCodes[currentLayerName] ?: "")
+        mutableStateOf(key.layerCodes[selectedLayerIndex] ?: "")
     }
 
     // Parse the current keycode into components (type and arguments)
@@ -437,8 +434,8 @@ fun KeyConfigDialog(
     val isKeycodeDataInitialized = KeycodeParser.isInitialized()
 
     // Initialize keycode components from current value
-    LaunchedEffect(key, selectedLayerIndex, currentLayerName) {
-        val code = key.layerCodes[currentLayerName] ?: ""
+    LaunchedEffect(key, selectedLayerIndex) {
+        val code = key.layerCodes[selectedLayerIndex] ?: ""
         currentKeycode = code
 
         // Parse the keycode using the parser
@@ -522,21 +519,36 @@ fun KeyConfigDialog(
                                 modifier = Modifier.padding(horizontal = 2.dp),
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text(i.toString(), style = MaterialTheme.typography.bodySmall)
+                                Text("$i", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
 
                     // Current keycode preview
-                    OutlinedTextField(
-                        value = currentKeycode,
-                        onValueChange = { }, // Read-only
-                        readOnly = true,
-                        label = { Text("Current Keycode") },
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 12.dp)
-                    )
+                    ) {
+                        Text(
+                            text = "Current Keycode",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                        Text(
+                            text = currentKeycode,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = MaterialTheme.shapes.small
+                                )
+                                .padding(12.dp)
+                        )
+                    }
 
                     // Keycode type selector with dropdown menu
                     var typeExpanded by remember { mutableStateOf(false) }
