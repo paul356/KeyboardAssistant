@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -21,12 +22,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -46,6 +52,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 
 /**
  * Main component for displaying the keyboard layout
@@ -285,7 +292,7 @@ fun KeyView(
 /**
  * Dialog for configuring a key's codes across all layers
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun KeyConfigDialog(
     key: KeyboardKey,
@@ -300,23 +307,60 @@ fun KeyConfigDialog(
         key.layerCodes.keys.toList()
     }
     
-    var editingLayerCodes = remember { 
-        mutableMapOf<String, String>().apply {
-            putAll(key.layerCodes)
-        }
+    var selectedLayerIndex by remember { mutableStateOf(0) }
+    val currentLayerName = if (selectedLayerIndex < layerNames.size) layerNames[selectedLayerIndex] else selectedLayerIndex.toString()
+    
+    // Store the current keycode for editing
+    var currentKeycode by remember { 
+        mutableStateOf(key.layerCodes[currentLayerName] ?: "")
     }
     
+    // Parse the current keycode into components (type and arguments)
+    var keycodeType by remember { mutableStateOf("") }
+    var keycodeArgs by remember { mutableStateOf(listOf<String>()) }
+    
+    // Get available keycode types from the KeycodeParser
+    val keycodeTypes = KeycodeParser.getKeycodeTypes()
+    
+    // Only show this dialog when keycode data is initialized
+    val isKeycodeDataInitialized = KeycodeParser.isInitialized()
+    
+    // Initialize keycode components from current value
+    LaunchedEffect(key, selectedLayerIndex, currentLayerName) {
+        val code = key.layerCodes[currentLayerName] ?: ""
+        currentKeycode = code
+        
+        // Parse the keycode using the parser
+        val (type, args) = KeycodeParser.parseKeycode(code)
+        keycodeType = type
+        keycodeArgs = args
+    }
+    
+    // Function to update the current keycode based on type and args
+    val updateCurrentKeycode = {
+        val newKeycode = if (keycodeArgs.isEmpty()) {
+            keycodeType
+        } else {
+            "$keycodeType ${keycodeArgs.joinToString(" ")}"
+        }
+        currentKeycode = newKeycode
+    }
+
     Dialog(
         onDismissRequest = onDismiss
     ) {
         Surface(
             shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surface
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.9f)
         ) {
             Column(
                 modifier = Modifier
                     .padding(16.dp)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
@@ -326,52 +370,379 @@ fun KeyConfigDialog(
                     modifier = Modifier.padding(bottom = 16.dp)
                 )
                 
-                // Input fields for each layer - use layer names when possible
-                for (i in 0 until totalLayers) {
-                    // Get the layer name, or use the index as a string if not available
-                    val layerName = if (i < layerNames.size) layerNames[i] else i.toString()
-                    
-                    OutlinedTextField(
-                        value = editingLayerCodes[layerName] ?: "",
-                        onValueChange = { editingLayerCodes[layerName] = it },
-                        label = { Text("Layer $layerName Code") },
+                if (!isKeycodeDataInitialized) {
+                    // Show a message if keycode data isn't loaded yet
+                    Text(
+                        text = "Waiting for keycode data from keyboard...",
+                        style = MaterialTheme.typography.bodyLarge,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                } else {
+                    // Layer selector
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 8.dp),
-                        singleLine = true
-                    )
-                }
-                
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    Button(onClick = onDismiss) {
-                        Text("Cancel")
+                            .padding(bottom = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Layer: ",
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                        
+                        for (i in 0 until totalLayers) {
+                            Button(
+                                onClick = { 
+                                    selectedLayerIndex = i 
+                                },
+                                colors = if (selectedLayerIndex == i) {
+                                    ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                },
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            ) {
+                                Text(i.toString())
+                            }
+                        }
                     }
                     
-                    Button(
-                        onClick = {
-                            // Update the key codes for each layer
-                            // We need to convert between layer names and indices for the callback
-                            editingLayerCodes.forEach { (layerName, code) ->
-                                // Try to find the index of this layer name
-                                val layerIndex = layerNames.indexOf(layerName)
-                                if (layerIndex != -1) {
-                                    onUpdateKey(key, layerIndex, code)
-                                } else {
-                                    // If layer name isn't in the list, try to parse it as an integer
-                                    layerName.toIntOrNull()?.let { index ->
-                                        onUpdateKey(key, index, code)
+                    // Current keycode preview
+                    OutlinedTextField(
+                        value = currentKeycode,
+                        onValueChange = { 
+                            currentKeycode = it
+                            
+                            // Try to parse the new value
+                            val (type, args) = KeycodeParser.parseKeycode(it)
+                            keycodeType = type 
+                            keycodeArgs = args
+                        },
+                        label = { Text("Current Keycode") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp)
+                    )
+                    
+                    // Keycode type selector
+                    Text(
+                        text = "Keycode Type:",
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier
+                            .align(Alignment.Start)
+                            .padding(bottom = 8.dp)
+                    )
+                    
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(keycodeTypes) { type ->
+                            FilterChip(
+                                selected = keycodeType == type,
+                                onClick = { 
+                                    keycodeType = type
+                                    
+                                    // Reset arguments based on the type's requirements
+                                    val requiredArgTypes = KeycodeParser.getArgTypesForKeycode(type)
+                                    
+                                    // Initialize with default values for each arg type
+                                    keycodeArgs = requiredArgTypes.map { argType ->
+                                        val options = KeycodeParser.getOptionsForArgType(argType)
+                                        options.firstOrNull() ?: ""
+                                    }
+                                    
+                                    updateCurrentKeycode()
+                                },
+                                label = { Text(type) }
+                            )
+                        }
+                    }
+                    
+                    // Get the argument types needed for the selected keycode type
+                    val argTypes = KeycodeParser.getArgTypesForKeycode(keycodeType)
+                    
+                    // Arguments UI based on keycode type
+                    if (argTypes.isNotEmpty()) {
+                        Text(
+                            text = "Keycode Arguments:",
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier
+                                .align(Alignment.Start)
+                                .padding(bottom = 8.dp)
+                        )
+                        
+                        // Make sure we have enough args for all arg types
+                        while (keycodeArgs.size < argTypes.size) {
+                            val argType = argTypes[keycodeArgs.size]
+                            val options = KeycodeParser.getOptionsForArgType(argType)
+                            keycodeArgs = keycodeArgs + (options.firstOrNull() ?: "")
+                        }
+                        
+                        // UI for each argument type
+                        argTypes.forEachIndexed { index, argType ->
+                            val currentArg = if (index < keycodeArgs.size) keycodeArgs[index] else ""
+                            
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 16.dp)
+                            ) {
+                                Text(
+                                    text = "Argument ${index + 1}: $argType",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(bottom = 8.dp)
+                                )
+                                
+                                when (argType) {
+                                    "basic_code" -> {
+                                        // Basic keycode selector
+                                        val basicKeycodes = KeycodeParser.getBasicKeycodes()
+                                        
+                                        // Allow manual input for advanced users
+                                        OutlinedTextField(
+                                            value = currentArg,
+                                            onValueChange = { 
+                                                val newArgs = keycodeArgs.toMutableList()
+                                                if (index < newArgs.size) {
+                                                    newArgs[index] = it
+                                                } else {
+                                                    newArgs.add(it)
+                                                }
+                                                keycodeArgs = newArgs
+                                                updateCurrentKeycode()
+                                            },
+                                            label = { Text("Basic Keycode") },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        
+                                        // Show common options in a scrollable row
+                                        Text(
+                                            text = "Common Options:",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.padding(vertical = 4.dp)
+                                        )
+                                        
+                                        val commonKeycodes = basicKeycodes.take(20) // First 20 for common options
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            commonKeycodes.forEach { code ->
+                                                FilterChip(
+                                                    selected = currentArg == code,
+                                                    onClick = { 
+                                                        val newArgs = keycodeArgs.toMutableList()
+                                                        if (index < newArgs.size) {
+                                                            newArgs[index] = code
+                                                        } else {
+                                                            newArgs.add(code)
+                                                        }
+                                                        keycodeArgs = newArgs
+                                                        updateCurrentKeycode()
+                                                    },
+                                                    label = { Text(code) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    "mod_bits" -> {
+                                        // Modifier bits are special - they can be combined with |
+                                        val modBits = KeycodeParser.getModBits()
+                                        
+                                        // Current selected mods
+                                        val selectedMods = currentArg.split("|")
+                                        
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            modBits.forEach { mod ->
+                                                FilterChip(
+                                                    selected = selectedMods.contains(mod),
+                                                    onClick = { 
+                                                        // Toggle the modifier bit
+                                                        val newSelectedMods = selectedMods.toMutableList()
+                                                        
+                                                        if (newSelectedMods.contains(mod)) {
+                                                            newSelectedMods.remove(mod)
+                                                        } else {
+                                                            newSelectedMods.add(mod)
+                                                        }
+                                                        
+                                                        val newArg = if (newSelectedMods.isEmpty()) {
+                                                            modBits.firstOrNull() ?: ""
+                                                        } else {
+                                                            newSelectedMods.joinToString("|")
+                                                        }
+                                                        
+                                                        val newArgs = keycodeArgs.toMutableList()
+                                                        if (index < newArgs.size) {
+                                                            newArgs[index] = newArg
+                                                        } else {
+                                                            newArgs.add(newArg)
+                                                        }
+                                                        keycodeArgs = newArgs
+                                                        updateCurrentKeycode()
+                                                    },
+                                                    label = { Text(mod) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    "layer_num" -> {
+                                        // Layer number selector using chips
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            for (i in 0 until KeycodeParser.getLayerCount()) {
+                                                FilterChip(
+                                                    selected = currentArg == i.toString(),
+                                                    onClick = {
+                                                        val newArgs = keycodeArgs.toMutableList()
+                                                        if (index < newArgs.size) {
+                                                            newArgs[index] = i.toString()
+                                                        } else {
+                                                            newArgs.add(i.toString())
+                                                        }
+                                                        keycodeArgs = newArgs
+                                                        updateCurrentKeycode()
+                                                    },
+                                                    label = { Text(i.toString()) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    "macro_code" -> {
+                                        // Macro code selector
+                                        val macros = KeycodeParser.getMacros()
+                                        
+                                        OutlinedTextField(
+                                            value = currentArg,
+                                            onValueChange = { 
+                                                val newArgs = keycodeArgs.toMutableList()
+                                                if (index < newArgs.size) {
+                                                    newArgs[index] = it
+                                                } else {
+                                                    newArgs.add(it)
+                                                }
+                                                keycodeArgs = newArgs
+                                                updateCurrentKeycode()
+                                            },
+                                            label = { Text("Macro") },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        
+                                        // Show grid of macros
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            macros.take(10).forEach { macro ->
+                                                FilterChip(
+                                                    selected = currentArg == macro,
+                                                    onClick = { 
+                                                        val newArgs = keycodeArgs.toMutableList()
+                                                        if (index < newArgs.size) {
+                                                            newArgs[index] = macro
+                                                        } else {
+                                                            newArgs.add(macro)
+                                                        }
+                                                        keycodeArgs = newArgs
+                                                        updateCurrentKeycode()
+                                                    },
+                                                    label = { Text(macro) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    "function_key_code" -> {
+                                        // Function key selector
+                                        val functionKeys = KeycodeParser.getFunctionKeys()
+                                        
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            functionKeys.forEach { func ->
+                                                FilterChip(
+                                                    selected = currentArg == func,
+                                                    onClick = { 
+                                                        val newArgs = keycodeArgs.toMutableList()
+                                                        if (index < newArgs.size) {
+                                                            newArgs[index] = func
+                                                        } else {
+                                                            newArgs.add(func)
+                                                        }
+                                                        keycodeArgs = newArgs
+                                                        updateCurrentKeycode()
+                                                    },
+                                                    label = { Text(func) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        // Generic text input for unknown arg types
+                                        OutlinedTextField(
+                                            value = currentArg,
+                                            onValueChange = { 
+                                                val newArgs = keycodeArgs.toMutableList()
+                                                if (index < newArgs.size) {
+                                                    newArgs[index] = it
+                                                } else {
+                                                    newArgs.add(it)
+                                                }
+                                                keycodeArgs = newArgs
+                                                updateCurrentKeycode()
+                                            },
+                                            label = { Text(argType) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
                                     }
                                 }
                             }
-                            onDismiss()
                         }
+                    }
+                    
+                    // Action buttons
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 16.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
-                        Text("Save")
+                        Button(
+                            onClick = onDismiss,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        ) {
+                            Text("Cancel")
+                        }
+                        
+                        Button(
+                            onClick = {
+                                // Update the key code for the current layer
+                                onUpdateKey(key, selectedLayerIndex, currentKeycode)
+                                onDismiss()
+                            }
+                        ) {
+                            Text("Save")
+                        }
                     }
                 }
             }

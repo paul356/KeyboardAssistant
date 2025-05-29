@@ -51,16 +51,29 @@ object KeyboardLayoutParser {
      */
     fun parse(layoutData: String?, keycodesData: String?, totalLayers: Int = 3): KeyboardLayout? {
         if (layoutData.isNullOrEmpty() || keycodesData.isNullOrEmpty()) {
+            android.util.Log.e("KeyboardLayoutParser", "Null or empty data provided: layoutData=${layoutData?.length ?: 0}, keycodesData=${keycodesData?.length ?: 0}")
             return null
         }
 
         try {
+            // Log layout data sample for debugging
+            val layoutSample = layoutData.take(100) + "..."
+            android.util.Log.d("KeyboardLayoutParser", "Parsing layout data: $layoutSample")
+            
             // Parse JSON layout data
             val layoutJson = JSONObject(layoutData)
-            val layoutsObj = layoutJson.getJSONObject("layouts")
             
-            // Extract version if available
+            // Check for version first
             val version = layoutJson.optInt("version", 1)
+            android.util.Log.d("KeyboardLayoutParser", "Layout version: $version")
+            
+            // Check if layouts object exists
+            if (!layoutJson.has("layouts")) {
+                android.util.Log.e("KeyboardLayoutParser", "Layout data missing 'layouts' object")
+                return null
+            }
+            
+            val layoutsObj = layoutJson.getJSONObject("layouts")
             
             // Get all available layer names from the JSON
             val extractedLayerNames = mutableListOf<String>()
@@ -73,6 +86,8 @@ object KeyboardLayoutParser {
                 extractedLayerNames.add(layerName)
                 allLayerData.add(Pair(layerName, layerArray))
             }
+            
+            android.util.Log.d("KeyboardLayoutParser", "Found ${extractedLayerNames.size} layers: ${extractedLayerNames.joinToString()}")
             
             // Ensure we have at least totalLayers names by adding default names if needed
             while (extractedLayerNames.size < totalLayers) {
@@ -103,68 +118,81 @@ object KeyboardLayoutParser {
             }
             
             // Parse keycode data
-            val keycodesJson = JSONObject(keycodesData)
-            val keycodesArray = keycodesJson.getJSONArray("keycodes")
-            val keycodeList = mutableListOf<String>()
-            for (i in 0 until keycodesArray.length()) {
-                keycodeList.add(keycodesArray.getString(i))
-            }
-            
-            // Extract quantum functions
-            val quantumFuncts = parseQuantumFunctions(keycodesJson)
-            
-            // Create keyboard keys from the parsed layout
-            val allKeys = mutableListOf<KeyboardKey>()
-            
-            if (namedLayerKeys.isNotEmpty()) {
-                // Get the first layer data to determine rows and columns
-                val firstLayer = namedLayerKeys.values.first()
-                val rows = firstLayer.size
-                val columns = firstLayer.maxOfOrNull { it.size } ?: 0
+            try {
+                val keycodesJson = JSONObject(keycodesData)
                 
-                for (rowIndex in 0 until rows) {
-                    for (colIndex in 0 until columns) {
-                        val layerCodesMap = mutableMapOf<String, String>()
-                        val displayLabelsMap = mutableMapOf<String, String>()
-                        
-                        // Get the key codes for this position across all layers
-                        for ((layerName, layerData) in namedLayerKeys) {
-                            if (rowIndex < layerData.size && colIndex < layerData[rowIndex].size) {
-                                val keyCode = layerData[rowIndex][colIndex]
-                                layerCodesMap[layerName] = keyCode
-                                
-                                // Extract a display label from the key code
-                                // Remove the command prefix (like "BS " or "MT ") and keep only the key name
-                                val parts = keyCode.split(" ")
-                                val displayLabel = if (parts.size > 1) parts.last() else keyCode
-                                displayLabelsMap[layerName] = displayLabel
-                            }
-                        }
-                        
-                        // Only create keys that have at least one layer defined
-                        if (layerCodesMap.isNotEmpty() && layerCodesMap.values.any { it != "BS ____" }) {
-                            allKeys.add(KeyboardKey(
-                                row = rowIndex,
-                                column = colIndex,
-                                layerCodes = layerCodesMap,
-                                displayLabels = displayLabelsMap
-                            ))
-                        }
-                    }
+                // Check if "basic_code" exists as it's required
+                if (!keycodesJson.has("basic_code")) {
+                    android.util.Log.e("KeyboardLayoutParser", "Keycode data missing 'basic_code' array")
+                    return null
                 }
                 
-                return KeyboardLayout(
-                    rows = rows,
-                    columns = columns,
-                    keys = allKeys,
-                    totalLayers = totalLayers,
-                    version = version,
-                    layerNames = extractedLayerNames
-                )
+                // Extract quantum functions
+                val quantumFuncts = parseQuantumFunctions(keycodesJson)
+                
+                // Create keyboard keys from the parsed layout
+                val allKeys = mutableListOf<KeyboardKey>()
+                
+                if (namedLayerKeys.isNotEmpty()) {
+                    // Get the first layer data to determine rows and columns
+                    val firstLayer = namedLayerKeys.values.first()
+                    val rows = firstLayer.size
+                    val columns = firstLayer.maxOfOrNull { it.size } ?: 0
+                    
+                    android.util.Log.d("KeyboardLayoutParser", "Creating keyboard with $rows rows and $columns columns")
+                    
+                    for (rowIndex in 0 until rows) {
+                        for (colIndex in 0 until columns) {
+                            val layerCodesMap = mutableMapOf<String, String>()
+                            val displayLabelsMap = mutableMapOf<String, String>()
+                            
+                            // Get the key codes for this position across all layers
+                            for ((layerName, layerData) in namedLayerKeys) {
+                                if (rowIndex < layerData.size && colIndex < layerData[rowIndex].size) {
+                                    val keyCode = layerData[rowIndex][colIndex]
+                                    layerCodesMap[layerName] = keyCode
+                                    
+                                    // Extract a display label from the key code
+                                    // Remove the command prefix (like "BS " or "MT ") and keep only the key name
+                                    val parts = keyCode.split(" ")
+                                    val displayLabel = if (parts.size > 1) parts.last() else keyCode
+                                    displayLabelsMap[layerName] = displayLabel
+                                }
+                            }
+                            
+                            // Only create keys that have at least one layer defined
+                            if (layerCodesMap.isNotEmpty() && layerCodesMap.values.any { it != "BS ____" }) {
+                                allKeys.add(KeyboardKey(
+                                    row = rowIndex,
+                                    column = colIndex,
+                                    layerCodes = layerCodesMap,
+                                    displayLabels = displayLabelsMap
+                                ))
+                            }
+                        }
+                    }
+                    
+                    android.util.Log.d("KeyboardLayoutParser", "Successfully created layout with ${allKeys.size} keys")
+                    
+                    return KeyboardLayout(
+                        rows = rows,
+                        columns = columns,
+                        keys = allKeys,
+                        totalLayers = totalLayers,
+                        version = version,
+                        layerNames = extractedLayerNames
+                    )
+                } else {
+                    android.util.Log.e("KeyboardLayoutParser", "No layer data found in layout")
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("KeyboardLayoutParser", "Error parsing keycode data: ${e.message}", e)
+                return null
             }
             
             return null
         } catch (e: Exception) {
+            android.util.Log.e("KeyboardLayoutParser", "Error parsing layout data: ${e.message}", e)
             e.printStackTrace()
             return null
         }
@@ -340,4 +368,241 @@ data class BluetoothDeviceInfo(
     val name: String,
     val address: String,
     val bondState: Int
+)
+
+/**
+ * Parser for extracting and managing keycode data from the raw BLE attribute
+ */
+object KeycodeParser {
+    private var basicKeycodes = listOf<String>()
+    private var modBits = listOf<String>()
+    private var macros = listOf<String>()
+    private var functionKeys = listOf<String>()
+    private var quantumFunctions = listOf<QuantumFunction>()
+    private var layerCount = 3
+
+    /**
+     * Parse the raw keycode data from BLE
+     */
+    fun parseKeycodeData(keycodesData: String?) {
+        if (keycodesData.isNullOrEmpty()) {
+            android.util.Log.e("KeycodeParser", "Null or empty keycode data provided")
+            return
+        }
+
+        try {
+            // Log sample for debugging
+            val keycodesSample = keycodesData.take(100) + "..."
+            android.util.Log.d("KeycodeParser", "Parsing keycode data: $keycodesSample")
+            
+            val keycodesJson = JSONObject(keycodesData)
+            
+            // Extract basic keycodes
+            val basicCodesArray = keycodesJson.optJSONArray("basic_code")
+            if (basicCodesArray != null) {
+                basicKeycodes = List(basicCodesArray.length()) { i -> basicCodesArray.getString(i) }
+                android.util.Log.d("KeycodeParser", "Parsed ${basicKeycodes.size} basic keycodes")
+            } else {
+                android.util.Log.e("KeycodeParser", "basic_code array not found in keycode data")
+            }
+            
+            // Extract modifier bits
+            val modBitsArray = keycodesJson.optJSONArray("mod_bits")
+            if (modBitsArray != null) {
+                modBits = List(modBitsArray.length()) { i -> modBitsArray.getString(i) }
+                android.util.Log.d("KeycodeParser", "Parsed ${modBits.size} modifier bits")
+            } else {
+                android.util.Log.e("KeycodeParser", "mod_bits array not found in keycode data")
+            }
+            
+            // Extract macro codes
+            val macroCodesArray = keycodesJson.optJSONArray("macro_code")
+            if (macroCodesArray != null) {
+                macros = List(macroCodesArray.length()) { i -> macroCodesArray.getString(i) }
+                android.util.Log.d("KeycodeParser", "Parsed ${macros.size} macro codes")
+            } else {
+                android.util.Log.e("KeycodeParser", "macro_code array not found in keycode data")
+            }
+            
+            // Extract function key codes
+            val functionKeyCodesArray = keycodesJson.optJSONArray("function_key_code")
+            if (functionKeyCodesArray != null) {
+                functionKeys = List(functionKeyCodesArray.length()) { i -> 
+                    functionKeyCodesArray.getString(i)
+                }
+                android.util.Log.d("KeycodeParser", "Parsed ${functionKeys.size} function key codes")
+            } else {
+                android.util.Log.e("KeycodeParser", "function_key_code array not found in keycode data")
+            }
+            
+            // Extract layer count
+            layerCount = keycodesJson.optInt("layer_num", 3)
+            android.util.Log.d("KeycodeParser", "Layer count: $layerCount")
+            
+            // Extract quantum functions
+            val functionsArray = keycodesJson.optJSONArray("quantum_functs")
+            if (functionsArray != null) {
+                quantumFunctions = List(functionsArray.length()) { i ->
+                    val functionObj = functionsArray.getJSONObject(i)
+                    val desc = functionObj.getString("desc")
+                    val argTypesArray = functionObj.getJSONArray("arg_types")
+                    val argTypes = List(argTypesArray.length()) { j -> 
+                        argTypesArray.getString(j) 
+                    }
+                    QuantumFunction(desc, argTypes)
+                }
+                android.util.Log.d("KeycodeParser", "Parsed ${quantumFunctions.size} quantum functions")
+            } else {
+                android.util.Log.e("KeycodeParser", "quantum_functs array not found in keycode data")
+            }
+            
+            android.util.Log.d("KeycodeParser", "Successfully parsed keycode data")
+        } catch (e: Exception) {
+            android.util.Log.e("KeycodeParser", "Error parsing keycode data: ${e.message}", e)
+            e.printStackTrace()
+        }
+    }
+    
+    /**
+     * Get all available keycode types from parsed data
+     */
+    fun getKeycodeTypes(): List<String> = quantumFunctions.map { it.desc }
+    
+    /**
+     * Get the basic keycodes
+     */
+    fun getBasicKeycodes(): List<String> = basicKeycodes
+    
+    /**
+     * Get modifier bits
+     */
+    fun getModBits(): List<String> = modBits
+    
+    /**
+     * Get macros
+     */
+    fun getMacros(): List<String> = macros
+    
+    /**
+     * Get function keys
+     */
+    fun getFunctionKeys(): List<String> = functionKeys
+    
+    /**
+     * Get layer count
+     */
+    fun getLayerCount(): Int = layerCount
+    
+    /**
+     * Get the argument types needed for a specific keycode type
+     */
+    fun getArgTypesForKeycode(keycodeType: String): List<String> {
+        return quantumFunctions.firstOrNull { it.desc == keycodeType }?.argTypes ?: emptyList()
+    }
+    
+    /**
+     * Parse a keycode string into components (type and arguments)
+     */
+    fun parseKeycode(keycode: String): Pair<String, List<String>> {
+        val parts = keycode.split(" ")
+        if (parts.isEmpty()) return Pair("BS", listOf("____"))
+        
+        val type = parts.first()
+        val args = if (parts.size > 1) parts.drop(1) else emptyList()
+        
+        return Pair(type, args)
+    }
+    
+    /**
+     * Get appropriate options for an argument type
+     */
+    fun getOptionsForArgType(argType: String): List<String> {
+        return when (argType) {
+            "basic_code" -> basicKeycodes
+            "mod_bits" -> modBits
+            "layer_num" -> List(layerCount) { it.toString() }
+            "macro_code" -> macros
+            "function_key_code" -> functionKeys
+            else -> emptyList()
+        }
+    }
+    
+    /**
+     * Check if the keycode data has been initialized
+     */
+    fun isInitialized(): Boolean {
+        return basicKeycodes.isNotEmpty() && quantumFunctions.isNotEmpty()
+    }
+}
+
+/**
+ * Represents the state of the BLE connection and data
+ * This serves as the source of truth for BleService
+ */
+sealed class BleConnectionState {
+    // Initial disconnected state
+    object Disconnected : BleConnectionState()
+    
+    // Scanning state with discovered devices
+    data class Scanning(val devices: List<BluetoothDeviceInfo> = emptyList()) : BleConnectionState()
+    
+    // Connection in progress
+    data class Connecting(val deviceAddress: String) : BleConnectionState()
+    
+    // Service discovery
+    data class DiscoveringServices(val deviceAddress: String) : BleConnectionState()
+    
+    // Reading layout data
+    data class ReadingLayoutData(val deviceAddress: String, val bytesRead: Int = 0) : BleConnectionState()
+    
+    // Reading keycode data
+    data class ReadingKeycodeData(val deviceAddress: String, val bytesRead: Int = 0) : BleConnectionState()
+    
+    // Connected with data
+    data class Connected(
+        val deviceAddress: String, 
+        val layoutData: String?, 
+        val keycodesData: String?
+    ) : BleConnectionState()
+    
+    // Sending layout update
+    data class UpdatingLayout(
+        val deviceAddress: String,
+        val currentChunk: Int,
+        val totalChunks: Int
+    ) : BleConnectionState()
+    
+    // Error state
+    data class Error(val message: String) : BleConnectionState()
+    
+    // Extension function to get a user-friendly status string for the UI
+    fun toStatusString(): String {
+        return when (this) {
+            is Disconnected -> "Disconnected"
+            is Scanning -> "Scanning..."
+            is Connecting -> "Connecting..."
+            is DiscoveringServices -> "Discovering services..."
+            is ReadingLayoutData -> "Reading layout data... (${bytesRead} bytes)"
+            is ReadingKeycodeData -> "Reading keycode data... (${bytesRead} bytes)"
+            is Connected -> "Connected"
+            is UpdatingLayout -> "Updating layout (${currentChunk}/${totalChunks})..."
+            is Error -> "Error: $message"
+        }
+    }
+    
+    // Extension function to determine if this state represents "data loaded"
+    fun hasCompleteData(): Boolean {
+        return this is Connected && layoutData != null && keycodesData != null
+    }
+}
+
+/**
+ * Wrapper for all the data needed by the MainViewModel regarding keyboard state
+ */
+data class KeyboardState(
+    val bleConnectionState: BleConnectionState = BleConnectionState.Disconnected,
+    val keyboardLayout: KeyboardLayout? = null,
+    val syncStatus: SyncStatus = SyncStatus.INIT,
+    val isModified: Boolean = false,
+    val modifiedKeysCount: Int = 0
 )

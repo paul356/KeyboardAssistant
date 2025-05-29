@@ -176,12 +176,10 @@ fun SimplifiedMainScreen(
     onLongPressSyncButton: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val keyboardLayout by viewModel.keyboardLayout.collectAsState()
+    val keyboardState by viewModel.keyboardState.collectAsState()
     val currentLayer by viewModel.currentLayer.collectAsState()
     val totalLayers by viewModel.totalLayers.collectAsState()
-    val syncStatus by viewModel.syncStatus.collectAsState()
     val syncTargetDevice by viewModel.syncTargetDevice.collectAsState()
-    val modifiedKeysCount by viewModel.modifiedKeysCount.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
     
     val coroutineScope = rememberCoroutineScope()
@@ -202,7 +200,7 @@ fun SimplifiedMainScreen(
                 .fillMaxWidth()
         ) {
             KeyboardLayoutView(
-                keyboardLayout = keyboardLayout,
+                keyboardLayout = keyboardState.keyboardLayout,
                 currentLayer = currentLayer,
                 totalLayers = totalLayers,
                 onLayerChange = { viewModel.setCurrentLayer(it) },
@@ -211,14 +209,14 @@ fun SimplifiedMainScreen(
             )
             
             // Show modified keys counter if any keys have been modified
-            if (modifiedKeysCount > 0) {
+            if (keyboardState.modifiedKeysCount > 0) {
                 Badge(
                     containerColor = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                 ) {
-                    Text("$modifiedKeysCount", color = MaterialTheme.colorScheme.onTertiary)
+                    Text("${keyboardState.modifiedKeysCount}", color = MaterialTheme.colorScheme.onTertiary)
                 }
             }
         }
@@ -227,7 +225,7 @@ fun SimplifiedMainScreen(
         
         // Sync button at the bottom
         SyncButton(
-            syncStatus = syncStatus,
+            syncStatus = keyboardState.syncStatus,
             isConnected = connectionStatus == "Connected",
             hasSyncTarget = syncTargetDevice != null,
             onClick = { 
@@ -249,11 +247,11 @@ fun SimplifiedMainScreen(
         Text(
             text = when {
                 syncTargetDevice == null -> "Tap to select a keyboard"
-                connectionStatus == "Disconnected" && syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
-                syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
-                syncStatus == SyncStatus.NOT_SYNCED -> "Tap to sync with keyboard"
-                syncStatus == SyncStatus.SYNCING -> "Syncing..."
-                syncStatus == SyncStatus.SYNCED -> "Synced"
+                connectionStatus == "Disconnected" && keyboardState.syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
+                keyboardState.syncStatus == SyncStatus.INIT -> "Connect to download keyboard layout"
+                keyboardState.syncStatus == SyncStatus.NOT_SYNCED -> "Tap to sync with keyboard"
+                keyboardState.syncStatus == SyncStatus.SYNCING -> "Syncing..."
+                keyboardState.syncStatus == SyncStatus.SYNCED -> "Synced"
                 else -> "Sync failed, tap to retry"
             },
             fontSize = 12.sp,
