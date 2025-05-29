@@ -547,20 +547,21 @@ sealed class BleConnectionState {
     data class Scanning(val devices: List<BluetoothDeviceInfo> = emptyList()) : BleConnectionState()
     
     // Connection in progress
-    data class Connecting(val deviceAddress: String) : BleConnectionState()
+    data class Connecting(val deviceAddress: String, val deviceName: String = "Unknown Device") : BleConnectionState()
     
     // Service discovery
-    data class DiscoveringServices(val deviceAddress: String) : BleConnectionState()
+    data class DiscoveringServices(val deviceAddress: String, val deviceName: String = "Unknown Device") : BleConnectionState()
     
     // Reading layout data
-    data class ReadingLayoutData(val deviceAddress: String, val bytesRead: Int = 0) : BleConnectionState()
+    data class ReadingLayoutData(val deviceAddress: String, val deviceName: String = "Unknown Device", val bytesRead: Int = 0) : BleConnectionState()
     
     // Reading keycode data
-    data class ReadingKeycodeData(val deviceAddress: String, val bytesRead: Int = 0) : BleConnectionState()
+    data class ReadingKeycodeData(val deviceAddress: String, val deviceName: String = "Unknown Device", val bytesRead: Int = 0) : BleConnectionState()
     
     // Connected with data
     data class Connected(
         val deviceAddress: String, 
+        val deviceName: String = "Unknown Device",
         val layoutData: String?, 
         val keycodesData: String?
     ) : BleConnectionState()
@@ -568,6 +569,7 @@ sealed class BleConnectionState {
     // Sending layout update
     data class UpdatingLayout(
         val deviceAddress: String,
+        val deviceName: String = "Unknown Device",
         val currentChunk: Int,
         val totalChunks: Int
     ) : BleConnectionState()

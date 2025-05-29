@@ -115,7 +115,7 @@ class MainActivity : ComponentActivity() {
                             devices = viewModel.discoveredDevices.collectAsState().value,
                             onStartScanClick = { viewModel.startScan() },
                             onStopScanClick = { viewModel.stopScan() },
-                            onDeviceSelected = { viewModel.setSyncTargetDevice(it) },
+                            onDeviceSelected = { address, name -> viewModel.setSyncTargetDevice(address, name) },
                             onDismiss = { viewModel.hideDeviceSelectionDialog() }
                         )
                     }
@@ -252,7 +252,7 @@ fun SimplifiedMainScreen(
                 keyboardState.syncStatus == SyncStatus.SYNCING -> {
                     when (keyboardState.bleConnectionState) {
                         is BleConnectionState.Connecting -> {
-                            "Connecting to ${(keyboardState.bleConnectionState as BleConnectionState.Connecting).deviceAddress.takeLast(8)}..."
+                            "Connecting to ${(keyboardState.bleConnectionState as BleConnectionState.Connecting).deviceName}..."
                         }
                         is BleConnectionState.DiscoveringServices -> {
                             "Discovering services..."
@@ -387,7 +387,7 @@ fun DeviceSelectionDialog(
     devices: List<BluetoothDeviceInfo>,
     onStartScanClick: () -> Unit,
     onStopScanClick: () -> Unit,
-    onDeviceSelected: (String) -> Unit,
+    onDeviceSelected: (String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
@@ -437,7 +437,7 @@ fun DeviceSelectionDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onDeviceSelected(device.address) }
+                                    .clickable { onDeviceSelected(device.address, device.name) }
                                     .padding(vertical = 12.dp, horizontal = 8.dp)
                             ) {
                                 Column {
