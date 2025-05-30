@@ -41,6 +41,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _syncTargetDeviceName = MutableStateFlow<String?>(null)
     val syncTargetDeviceName = _syncTargetDeviceName.asStateFlow()
+    
+    private val _selectedPhysicalLayout = MutableStateFlow<String?>("ninjia-keyboard-v1")
+    val selectedPhysicalLayout = _selectedPhysicalLayout.asStateFlow()
 
     private val _showDeviceSelectionDialog = MutableStateFlow(false)
     val showDeviceSelectionDialog = _showDeviceSelectionDialog.asStateFlow()
@@ -55,6 +58,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Load saved sync target device
         _syncTargetDevice.value = prefs.getString("syncTargetDevice", null)
         _syncTargetDeviceName.value = prefs.getString("syncTargetDeviceName", null)
+        _selectedPhysicalLayout.value = prefs.getString("selectedPhysicalLayout", "ninjia-keyboard-v1")
 
         // Observe BLE connection state
         viewModelScope.launch {
@@ -407,6 +411,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             syncStatus = SyncStatus.ERROR,
             modifiedKeysCount = mergedLayout.keys.count { it.isModified }
         )
+    }
+
+    /**
+     * Set the selected physical keyboard layout by name
+     */
+    fun setPhysicalLayout(layoutName: String?) {
+        _selectedPhysicalLayout.value = layoutName
+        // Save to preferences
+        prefs.edit().putString("selectedPhysicalLayout", layoutName).apply()
+    }
+    
+    /**
+     * Add a new physical keyboard layout from JSON string
+     * 
+     * @param json The JSON string containing the keyboard dimensions data
+     * @return The name of the added layout, or null if parsing failed
+     */
+    fun addPhysicalLayoutFromJson(json: String): String? {
+        val layoutName = KeyboardDimensionsInitializer.addLayoutFromJson(json)
+        if (layoutName != null) {
+            // Automatically select the newly added layout
+            setPhysicalLayout(layoutName)
+        }
+        return layoutName
+    }
+    
+    /**
+     * Get all available physical keyboard layouts
+     */
+    fun getAvailablePhysicalLayouts(): List<String> {
+        return KeyboardDimensionsRepository.getAllLayouts().keys.toList()
     }
 
     override fun onCleared() {

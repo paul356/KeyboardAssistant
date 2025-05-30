@@ -46,6 +46,11 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val TAG = "MainActivity"
     private val viewModel: MainViewModel by viewModels()
+    
+    // Initialize keyboard dimensions
+    init {
+        KeyboardDimensionsInitializer.initialize()
+    }
 
     // Permission launcher
     private val requestPermissionLauncher = registerForActivityResult(
@@ -171,8 +176,28 @@ class MainActivity : ComponentActivity() {
 
         requestPermissionLauncher.launch(permissions)
     }
+
+    /**
+     * Parse a JSON keyboard layout and add it to the repository
+     */
+    private fun addKeyboardLayoutFromJson(json: String): Boolean {
+        return try {
+            val layoutName = viewModel.addPhysicalLayoutFromJson(json)
+            if (layoutName != null) {
+                Log.d(TAG, "Successfully added keyboard layout: $layoutName")
+                true
+            } else {
+                Log.e(TAG, "Failed to parse keyboard layout JSON")
+                false
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing keyboard layout JSON", e)
+            false
+        }
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SimplifiedMainScreen(
     viewModel: MainViewModel,
@@ -202,18 +227,82 @@ fun SimplifiedMainScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            // Get the selected physical layout name
+            val physicalLayoutName by viewModel.selectedPhysicalLayout.collectAsState()
+            
             KeyboardLayoutView(
                 keyboardLayout = keyboardState.keyboardLayout,
                 currentLayer = currentLayer,
                 totalLayers = totalLayers,
                 onLayerChange = { viewModel.setCurrentLayer(it) },
                 onKeyClick = { viewModel.selectKey(it) },
+                physicalLayoutName = physicalLayoutName,
                 modifier = Modifier.fillMaxSize()
             )
         }
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        // Layout selector dropdown 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Physical Layout:",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+            
+            val selectedLayout by viewModel.selectedPhysicalLayout.collectAsState()
+            val availableLayouts = remember { viewModel.getAvailablePhysicalLayouts() }
+            var dropdownExpanded by remember { mutableStateOf(false) }
+            
+            ExposedDropdownMenuBox(
+                expanded = dropdownExpanded,
+                onExpandedChange = { dropdownExpanded = it },
+                modifier = Modifier.weight(1f)
+            ) {
+                OutlinedTextField(
+                    value = selectedLayout ?: "None",
+                    onValueChange = {},
+                    readOnly = true,
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
+                    modifier = Modifier
+                        .menuAnchor()
+                        .fillMaxWidth(),
+                    singleLine = true
+                )
+                
+                ExposedDropdownMenu(
+                    expanded = dropdownExpanded,
+                    onDismissRequest = { dropdownExpanded = false }
+                ) {
+                    // None option
+                    DropdownMenuItem(
+                        text = { Text("None") },
+                        onClick = {
+                            viewModel.setPhysicalLayout(null)
+                            dropdownExpanded = false
+                        }
+                    )
+                    
+                    // Available layouts
+                    availableLayouts.forEach { layout ->
+                        DropdownMenuItem(
+                            text = { Text(layout) },
+                            onClick = {
+                                viewModel.setPhysicalLayout(layout)
+                                dropdownExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        
         // Sync button at the bottom
         SyncButton(
             syncStatus = keyboardState.syncStatus,

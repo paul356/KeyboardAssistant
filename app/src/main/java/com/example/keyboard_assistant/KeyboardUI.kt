@@ -8,6 +8,16 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.foundation.layout.offset
+import android.graphics.Paint
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -62,6 +72,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
@@ -77,6 +89,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.geometry.center
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.ui.platform.LocalDensity
 
 /**
  * Main component for displaying the keyboard layout
@@ -88,6 +102,7 @@ fun KeyboardLayoutView(
     totalLayers: Int,
     onLayerChange: (Int) -> Unit,
     onKeyClick: (KeyboardKey) -> Unit,
+    physicalLayoutName: String? = null,
     modifier: Modifier = Modifier
 ) {
     if (keyboardLayout == null) {
@@ -116,6 +131,13 @@ fun KeyboardLayoutView(
     // State for auto-hide functionality
     var isScrollbarVisible by remember { mutableStateOf(false) }
 
+    // Get physical layout if available
+    val physicalLayout = if (!physicalLayoutName.isNullOrBlank()) {
+        KeyboardDimensionsRepository.getLayout(physicalLayoutName)
+    } else {
+        null
+    }
+
     Column(modifier = modifier) {
         // Keyboard grid with horizontal scroll
         Box(
@@ -123,52 +145,151 @@ fun KeyboardLayoutView(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            // Scrollable keyboard layout
+            // Scrollable keyboard layout with flingBehavior to stop at content boundary
             val scrollState = rememberScrollState()
+            val flingBehavior = ScrollableDefaults.flingBehavior()
 
-            Row(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .horizontalScroll(scrollState)
-                    .padding(keyboardPadding)
-            ) {
-                // Render keyboard by rows and columns
-                Column {
-                    // Group keys by row
-                    val keysByRow = keyboardLayout.keys.groupBy { it.row }
+            // Check for available layouts and log for debugging
+            val availableLayouts = KeyboardDimensionsRepository.getAllLayouts()
+            android.util.Log.d("KeyboardUI", "Available layouts: ${availableLayouts.keys.joinToString()}")
 
-                    // For each row in the layout
-                    for (rowIndex in 0 until keyboardLayout.rows) {
-                        val rowKeys = keysByRow[rowIndex] ?: emptyList()
+            // Try different fallback strategies if the selected layout isn't available
+            val actualPhysicalLayout = when {
+                // First try the specified layout
+                physicalLayout != null -> physicalLayout
 
-                        // Create a row of keys
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(keySpacing)
-                        ) {
-                            // For each column in this row, find the key or show empty space
-                            for (colIndex in 0 until keyboardLayout.columns) {
-                                val key = rowKeys.find { it.column == colIndex }
+                                          // Then try the default "ninjia-keyboard-v1" layout
+                                          KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1") != null ->
+                KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1")
 
-                                if (key != null) {
-                                    // Calculate width based on key's width property
-                                    val width = keySize * key.width + keySpacing * (key.width - 1)
-                                    val height = keySize * key.height + keySpacing * (key.height - 1)
+                // Finally, if there's any layout available, use the first one
+                availableLayouts.isNotEmpty() -> availableLayouts.values.first()
 
-                                    // KeyView now uses layer index directly instead of layer name
-                                    KeyView(
-                                        key = key,
-                                        currentLayerIndex = currentLayer,
-                                        onClick = { onKeyClick(key) },
-                                        modifier = Modifier.size(width = width, height = height)
-                                    )
-                                } else {
-                                    // Empty space where there's no key
-                                    Spacer(modifier = Modifier.size(keySize))
-                                }
-                            }
+                // No layouts available
+                else -> null
+            }
+
+            android.util.Log.d("KeyboardUI", "Selected layout: ${actualPhysicalLayout?.name ?: "none"}")
+
+            if (actualPhysicalLayout == null) {
+                // Display an error message if no layout is available
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(keyboardPadding),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No physical keyboard layout available.\nPlease check initialization of KeyboardDimensionsRepository.",
+                        textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            } else {
+                // Render using physical layout dimensions
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(keyboardPadding)
+                ) {
+                    // Use BoxWithConstraints to get the available width
+                    BoxWithConstraints(
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        val availableWidth = maxWidth
+
+                        // Create a mapping system from layout positions to keys
+                        val layoutPosToKeyMap = keyboardLayout.keys.associateBy {
+                            it.row * keyboardLayout.columns + it.column
                         }
 
-                        Spacer(modifier = Modifier.height(keySpacing))
+                        android.util.Log.d("KeyboardUI", "Created layoutPosToKeyMap with ${layoutPosToKeyMap.size} keys")
+                        android.util.Log.d("KeyboardUI", "Physical layout has ${actualPhysicalLayout.dimensions.size} rows")
+                        android.util.Log.d("KeyboardUI", "Logical layout has ${keyboardLayout.rows} rows and ${keyboardLayout.columns} columns")
+
+                        // Find max X and Y coordinates to determine the scaling
+                        val maxX = actualPhysicalLayout.dimensions.maxOf { row ->
+                            row.maxOfOrNull { it.corners.maxOf { corner -> corner.x } } ?: 0f
+                        }
+                        val maxY = actualPhysicalLayout.dimensions.maxOf { row ->
+                            row.maxOfOrNull { it.corners.maxOf { corner -> corner.y } } ?: 0f
+                        }
+
+                        // Log dimensions for debugging
+                        android.util.Log.d("KeyboardUI", "Physical layout dimensions: maxX=$maxX, maxY=$maxY")
+
+                        // Since KeyboardDimensions.parseLayoutFromJson now scales units to dp,
+                        // we no longer need to apply the base unit conversion (60dp per unit)
+                        // We just need to calculate a scale factor to fit the keyboard on the screen
+
+                        // Get the width of the parent container in dp
+                        val availableWidthInDp = availableWidth
+
+                        // Calculate a fitting scale factor for the keyboard width with a bit of padding
+                        // We want a number between 0.5 and 2 to avoid making the keyboard too small or too large
+                        val scaleFactor = (availableWidthInDp.value / (maxX + 40f)) // Add 40 units for padding
+                            .coerceIn(0.5f, 2f)
+
+                        // Log the calculated scale factor
+                        android.util.Log.d("KeyboardUI", "Using scaleFactor=$scaleFactor for keyboard rendering (availableWidth=$availableWidth)")
+
+                        // Calculate exact dimensions needed for the keyboard
+                        // maxX and maxY are already in dp units (scaled in parseLayoutFromJson)
+                        val keyboardWidth = (maxX * scaleFactor).dp
+                        val keyboardHeight = (maxY * scaleFactor).dp
+
+                        // Calculate if we need horizontal scrolling at all
+                        val needsScrolling = keyboardWidth > availableWidth
+
+                        android.util.Log.d("KeyboardUI", "Keyboard dimensions: width=$keyboardWidth, height=$keyboardHeight, needsScrolling=$needsScrolling")
+                        android.util.Log.d("KeyboardUI", "Available width: $availableWidth")
+                        android.util.Log.d("KeyboardUI", "Scrollable container will have width: ${if (needsScrolling) availableWidth else keyboardWidth}")
+                        android.util.Log.d("KeyboardUI", "Content inside will have width: $keyboardWidth")
+
+                        // Wrap the content in a Box with horizontalScroll to make it properly scrollable
+                        // Only enable scrolling if keyboard is wider than available space
+                        if (needsScrolling) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(availableWidth)
+                                    .clip(RectangleShape) // Force rectangular clipping
+                                    .horizontalScroll(
+                                        state = scrollState,
+                                        flingBehavior = flingBehavior
+                                    )
+                            ) {
+                                // Content box with exact keyboard dimensions
+                                Box(
+                                    modifier = Modifier
+                                        .width(keyboardWidth)
+                                        .height(keyboardHeight)
+                                ) {
+                                    KeyboardContent(
+                                        actualPhysicalLayout = actualPhysicalLayout,
+                                        layoutPosToKeyMap = layoutPosToKeyMap,
+                                        currentLayer = currentLayer,
+                                        scaleFactor = scaleFactor,
+                                        onKeyClick = onKeyClick
+                                    )
+                                }
+                            }
+                        } else {
+                            // No scrolling needed - just show the keyboard directly
+                            Box(
+                                modifier = Modifier
+                                    .width(keyboardWidth)
+                                    .height(keyboardHeight)
+                            ) {
+                                KeyboardContent(
+                                    actualPhysicalLayout = actualPhysicalLayout,
+                                    layoutPosToKeyMap = layoutPosToKeyMap,
+                                    currentLayer = currentLayer,
+                                    scaleFactor = scaleFactor,
+                                    onKeyClick = onKeyClick
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -342,63 +463,6 @@ fun LayerSelector(
                     textAlign = TextAlign.Center
                 )
             }
-        }
-    }
-}
-
-/**
- * Component for visualizing a single key
- */
-@Composable
-fun KeyView(
-    key: KeyboardKey,
-    currentLayerIndex: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    // Get the display label for current layer using layer index
-    val keyCode = key.layerCodes[currentLayerIndex]
-
-    // Log missing keyCode for debugging
-    if (keyCode == null) {
-        android.util.Log.w("KeyView",
-            "KeyCode not found for layer $currentLayerIndex at position (${key.row}, ${key.column}). " +
-            "Available layers: ${key.layerCodes.keys.joinToString(", ", "[", "]")}")
-    }
-
-    val actualKeyCode = keyCode ?: ""
-    val label = key.displayLabels[currentLayerIndex] ?: actualKeyCode
-
-    // Determine key color based on function type (BS, MT, LT, etc.)
-    val keyFunction = actualKeyCode.split(" ").firstOrNull() ?: ""
-    val keyColor = when(keyFunction) {
-        "BS" -> MaterialTheme.colorScheme.surface
-        "MT" -> MaterialTheme.colorScheme.primaryContainer
-        "TO" -> MaterialTheme.colorScheme.tertiaryContainer
-        "FT" -> MaterialTheme.colorScheme.secondaryContainer
-        else -> key.color ?: MaterialTheme.colorScheme.surface
-    }
-
-    Card(
-        modifier = modifier
-            .clickable { onClick() },
-        colors = CardDefaults.cardColors(
-            containerColor = keyColor,
-        ),
-        elevation = CardDefaults.cardElevation(
-            defaultElevation = 4.dp
-        )
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyLarge,
-                textAlign = TextAlign.Center,
-                maxLines = 1
-            )
         }
     }
 }
@@ -960,4 +1024,243 @@ fun KeyConfigDialog(
             }
         }
     }
+}
+
+/**
+ * Extension function to draw a key on the Canvas based on physical dimensions
+ */
+private fun DrawScope.drawKey(
+    keyDimension: KeyDimension,
+    key: KeyboardKey,
+    currentLayer: Int,
+    scaleFactor: Float
+) {
+    // Log key dimensions and scale factor for debugging
+    // keyDimension values are already in dp units from parseLayoutFromJson
+    val width = keyDimension.width
+    val height = keyDimension.height
+    android.util.Log.d("KeyboardUI", "Drawing key with dimensions width=$width, height=$height, scaleFactor=$scaleFactor")
+
+    // Get the display label for current layer
+    val keyCode = key.layerCodes[currentLayer] ?: ""
+    val label = key.displayLabels[currentLayer] ?: keyCode
+
+    // Determine key color based on function type (BS, MT, LT, etc.)
+    val keyFunction = keyCode.split(" ").firstOrNull() ?: ""
+    val keyColor = when(keyFunction) {
+        "BS" -> Color.LightGray.copy(alpha = 0.7f)
+        "MT" -> Color(0xFF90CAF9) // Light blue
+        "TO" -> Color(0xFFA5D6A7) // Light green
+        "FT" -> Color(0xFFFFCC80) // Light orange
+        else -> key.color ?: Color.White
+    }
+
+    // Create a path for the key shape
+    val keyPath = Path()
+    keyDimension.corners.forEachIndexed { index, corner ->
+        // Apply scale factor to already-dp coordinates from keyDimension
+        // Then convert from dp to pixels for Canvas drawing
+        val scaledXPx = (corner.x * scaleFactor).dp.toPx()
+        val scaledYPx = (corner.y * scaleFactor).dp.toPx()
+
+        if (index == 0) {
+            keyPath.moveTo(scaledXPx, scaledYPx)
+        } else {
+            keyPath.lineTo(scaledXPx, scaledYPx)
+        }
+    }
+    keyPath.close()
+
+    // Draw key with shadow effect first
+    drawPath(
+        path = keyPath,
+        color = Color.Black.copy(alpha = 0.2f),
+        style = Fill
+    )
+
+    // Offset slightly for shadow effect - convert shadow offset to pixels too
+    val shadowOffsetPx = 1.dp.toPx()
+    val shadowPath = Path()
+    keyDimension.corners.forEachIndexed { index, corner ->
+        val scaledXPx = (corner.x * scaleFactor).dp.toPx() - shadowOffsetPx
+        val scaledYPx = (corner.y * scaleFactor).dp.toPx() - shadowOffsetPx
+
+        if (index == 0) {
+            shadowPath.moveTo(scaledXPx, scaledYPx)
+        } else {
+            shadowPath.lineTo(scaledXPx, scaledYPx)
+        }
+    }
+    shadowPath.close()
+
+    // Draw the key shape over the shadow
+    drawPath(
+        path = shadowPath,
+        color = keyColor,
+        style = Fill
+    )
+
+    // Add a border to make the key stand out
+    drawPath(
+        path = shadowPath,
+        color = Color.Gray.copy(alpha = 0.5f),
+        style = Stroke(width = 1.5.dp.toPx())
+    )
+
+    // Calculate the center position for the label - convert to pixels
+    val centerXPx = (keyDimension.center.x * scaleFactor).dp.toPx() - shadowOffsetPx
+    val centerYPx = (keyDimension.center.y * scaleFactor).dp.toPx() - shadowOffsetPx
+
+    // Draw the label
+    drawIntoCanvas { canvas ->
+        // Get key dimensions (already in dp units, scaled again by scaleFactor)
+        // Convert to pixels for proper font sizing calculations
+        val keyWidthPx = (keyDimension.width * scaleFactor).dp.toPx()
+        val keyHeightPx = (keyDimension.height * scaleFactor).dp.toPx()
+
+        // Log font scaling values for debugging
+        android.util.Log.d("KeyboardUI", "Key dimensions for font scaling: width=${keyWidthPx}px, height=${keyHeightPx}px")
+
+        // Adaptive font sizing - The smaller the key or longer the text, the smaller the font
+        val baseFontSize = 14.sp.toPx()
+        val minDimension = minOf(keyWidthPx, keyHeightPx)
+
+        // Calculate font size based on both key size and text length
+        val lengthAdjustment = if (label.length > 1) {
+            // Reduce size for longer text
+            1.0f - (minOf(label.length, 8) - 1) * 0.1f
+        } else {
+            // Keep full size for single characters
+            1.0f
+        }
+
+        // Calculate final font size with multiple factors
+        // 1. Don't exceed 40% of the key's smallest dimension
+        // 2. Apply length adjustment
+        // 3. Don't exceed the base font size
+        val fontSize = minOf(
+            baseFontSize,
+            minDimension * 0.4f * lengthAdjustment
+        )
+
+        // Prepare paint object
+        val paint = Paint().apply {
+            color = Color.Black.toArgb()
+            textSize = maxOf(fontSize, 8f)  // Ensure minimum readability
+            textAlign = Paint.Align.CENTER
+
+            // Make small text and symbols bold for better visibility
+            isFakeBoldText = label.length <= 2 || fontSize < 12f
+        }
+
+        // Android's drawText positions the text baseline at y coordinate
+        // Need to offset to center vertically
+        val textOffset = paint.textSize / 3  // Approximation for text baseline offset
+
+        // Draw the text centered on the key - use pixel coordinates
+        canvas.nativeCanvas.drawText(
+            label,
+            centerXPx,
+            centerYPx + textOffset,
+            paint
+        )
+    }
+}
+
+/**
+ * Composable that renders the keyboard content (Canvas + clickable overlays)
+ */
+@Composable
+private fun KeyboardContent(
+    actualPhysicalLayout: KeyboardPhysicalLayout,
+    layoutPosToKeyMap: Map<Int, KeyboardKey>,
+    currentLayer: Int,
+    scaleFactor: Float,
+    onKeyClick: (KeyboardKey) -> Unit
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val containerWidth = maxWidth
+        val containerHeight = maxHeight
+
+        // Draw the keyboard background with Canvas
+        Canvas(modifier = Modifier.fillMaxSize()) {
+        // For each row in the physical layout
+        actualPhysicalLayout.dimensions.forEachIndexed { _, dimensionRow ->
+            // For each key dimension in this row
+            dimensionRow.forEach { keyDimension ->
+                // Find the corresponding logical key using layoutPosToKeyMap
+                val key = layoutPosToKeyMap[keyDimension.layoutPosition]
+
+                if (key != null) {
+                    // Draw the key at its physical position
+                    drawKey(
+                        keyDimension = keyDimension,
+                        key = key,
+                        currentLayer = currentLayer,
+                        scaleFactor = scaleFactor
+                    )
+                } else {
+                    // This indicates a bug - log error for investigation
+                    android.util.Log.e("KeyboardUI", "BUG: No key found in layoutPosToKeyMap for layoutPosition=${keyDimension.layoutPosition}. " +
+                        "This suggests a mismatch between physical layout and logical keyboard data.")
+                }
+            }
+        }
+    }
+
+    // Now add clickable overlays for each key, but only for keys that are within visible bounds
+    actualPhysicalLayout.dimensions.forEach { dimensionRow ->
+        dimensionRow.forEach { keyDimension ->
+            // Use layoutPosToKeyMap directly
+            val key = layoutPosToKeyMap[keyDimension.layoutPosition]
+
+            if (key != null) {
+                // Calculate key position and bounds
+                val keyLeftEdge = keyDimension.corners.minOf { it.x } * scaleFactor
+                val keyRightEdge = keyDimension.corners.maxOf { it.x } * scaleFactor
+                val keyWidth = keyDimension.width * scaleFactor
+                val keyHeight = keyDimension.height * scaleFactor
+
+                // Log key position for debugging
+                android.util.Log.d("KeyboardUI", "Key at layoutPos=${keyDimension.layoutPosition}: leftEdge=${keyLeftEdge}dp, rightEdge=${keyRightEdge}dp, width=${keyWidth}dp")
+
+                // Only render clickable overlay if the key is at least partially visible within the content bounds
+                // We allow a small buffer for keys that might be partially visible
+                val isVisible = keyLeftEdge < containerWidth.value && keyRightEdge > 0
+
+                if (isVisible) {
+                    Box(
+                        modifier = Modifier
+                            .offset(
+                                x = (keyDimension.corners.minOf { it.x } * scaleFactor).dp,
+                                y = (keyDimension.corners.minOf { it.y } * scaleFactor).dp
+                            )
+                            .size(
+                                width = keyWidth.dp,
+                                height = keyHeight.dp
+                            )
+                            .clickable {
+                                android.util.Log.d("KeyboardUI", "Clicked key at layoutPosition=${keyDimension.layoutPosition}, row=${key.row}, col=${key.column}")
+
+                                // Create a debug notification to track which key is being clicked
+                            val currentLayerCode = key.layerCodes[currentLayer] ?: "none"
+                            val currentLabel = key.displayLabels[currentLayer] ?: currentLayerCode
+
+                            android.util.Log.d("KeyboardUI", "Current layer=$currentLayer, keycode=$currentLayerCode, label=$currentLabel")
+
+                            // Pass the key to the click handler
+                            onKeyClick(key)
+                        }
+                )
+            } else {
+                // This indicates a bug - log error for investigation
+                android.util.Log.e("KeyboardUI", "BUG: No key found in layoutPosToKeyMap for layoutPosition=${keyDimension.layoutPosition}. " +
+                    "Physical key at center=(${keyDimension.center.x}, ${keyDimension.center.y}), " +
+                    "size=${keyDimension.width}x${keyDimension.height}. " +
+                    "This suggests a mismatch between physical layout and logical keyboard data.")
+            }
+        }
+    }
+}
+}
 }
