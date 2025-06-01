@@ -257,7 +257,8 @@ fun KeyboardLayoutView(
                                     .horizontalScroll(
                                         state = scrollState,
                                         flingBehavior = flingBehavior
-                                    )
+                                    ),
+                                    contentAlignment = Alignment.Center
                             ) {
                                 // Content box with exact keyboard dimensions
                                 Box(
@@ -279,7 +280,8 @@ fun KeyboardLayoutView(
                             Box(
                                 modifier = Modifier
                                     .width(keyboardWidth)
-                                    .height(keyboardHeight)
+                                    .height(keyboardHeight),
+                                    contentAlignment = Alignment.Center
                             ) {
                                 KeyboardContent(
                                     actualPhysicalLayout = actualPhysicalLayout,
