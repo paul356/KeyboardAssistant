@@ -215,6 +215,11 @@ fun SimplifiedMainScreen(
     // Track long press state
     var isLongPressing by remember { mutableStateOf(false) }
 
+    // Set default physical layout to "ninja-keyboard-v1" on first composition
+    LaunchedEffect(Unit) {
+        viewModel.setPhysicalLayout("ninja-keyboard-v1")
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -243,66 +248,6 @@ fun SimplifiedMainScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Layout selector dropdown 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Physical Layout:",
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(end = 8.dp)
-            )
-            
-            val selectedLayout by viewModel.selectedPhysicalLayout.collectAsState()
-            val availableLayouts = remember { viewModel.getAvailablePhysicalLayouts() }
-            var dropdownExpanded by remember { mutableStateOf(false) }
-            
-            ExposedDropdownMenuBox(
-                expanded = dropdownExpanded,
-                onExpandedChange = { dropdownExpanded = it },
-                modifier = Modifier.weight(1f)
-            ) {
-                OutlinedTextField(
-                    value = selectedLayout ?: "None",
-                    onValueChange = {},
-                    readOnly = true,
-                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
-                    modifier = Modifier
-                        .menuAnchor()
-                        .fillMaxWidth(),
-                    singleLine = true
-                )
-                
-                ExposedDropdownMenu(
-                    expanded = dropdownExpanded,
-                    onDismissRequest = { dropdownExpanded = false }
-                ) {
-                    // None option
-                    DropdownMenuItem(
-                        text = { Text("None") },
-                        onClick = {
-                            viewModel.setPhysicalLayout(null)
-                            dropdownExpanded = false
-                        }
-                    )
-                    
-                    // Available layouts
-                    availableLayouts.forEach { layout ->
-                        DropdownMenuItem(
-                            text = { Text(layout) },
-                            onClick = {
-                                viewModel.setPhysicalLayout(layout)
-                                dropdownExpanded = false
-                            }
-                        )
-                    }
-                }
-            }
-        }
-        
         // Sync button at the bottom
         SyncButton(
             syncStatus = keyboardState.syncStatus,
