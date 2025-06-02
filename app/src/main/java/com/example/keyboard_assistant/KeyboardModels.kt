@@ -14,7 +14,8 @@ data class KeyboardLayout(
     val totalLayers: Int = 3, // Default to 3 layers, but can be configured
     val version: Int = 1, // Version number for tracking changes
     val layerNames: List<String> = List(totalLayers) { "$it" }, // Store original layer names in order without prefix
-    val layerIndexToNameMap: Map<Int, String> = layerNames.mapIndexed { index, name -> index to name }.toMap() // Mapping from layer index to layer name
+    val layerIndexToNameMap: Map<Int, String> = layerNames.mapIndexed { index, name -> index to name }.toMap(), // Mapping from layer index to layer name
+    val keyboardName: String? = null // Physical keyboard layout name from "keyboard-name" field
 ) {
     /**
      * Get layer name by index
@@ -64,6 +65,7 @@ object KeyboardLayoutParser {
 
     /**
      * Parse layout and keycodes data into a structured keyboard layout
+     * @return KeyboardLayout with keyboardName field set from "keyboard-name" field in JSON
      */
     fun parse(layoutData: String?, keycodesData: String?, totalLayers: Int = 3): KeyboardLayout? {
         if (layoutData.isNullOrEmpty() || keycodesData.isNullOrEmpty()) {
@@ -78,6 +80,18 @@ object KeyboardLayoutParser {
 
             // Parse JSON layout data
             val layoutJson = JSONObject(layoutData)
+
+            // Extract the physical keyboard layout name from "keyboard-name" field
+            val physicalLayoutName = if (layoutJson.has("keyboard-name")) {
+                layoutJson.getString("keyboard-name")
+            } else {
+                null
+            }
+            if (physicalLayoutName != null) {
+                android.util.Log.d("KeyboardLayoutParser", "Found keyboard-name: $physicalLayoutName")
+            } else {
+                android.util.Log.w("KeyboardLayoutParser", "No keyboard-name field found in layout JSON")
+            }
 
             // Check for version first
             val version = layoutJson.optInt("version", 1)
@@ -198,15 +212,18 @@ object KeyboardLayoutParser {
                     // Create the layer index to name mapping
                     val layerIndexToNameMap = extractedLayerNames.mapIndexed { index, name -> index to name }.toMap()
 
-                    return KeyboardLayout(
+                    val keyboardLayout = KeyboardLayout(
                         rows = rows,
                         columns = columns,
                         keys = allKeys,
                         totalLayers = totalLayers,
                         version = version,
                         layerNames = extractedLayerNames,
-                        layerIndexToNameMap = layerIndexToNameMap
+                        layerIndexToNameMap = layerIndexToNameMap,
+                        keyboardName = physicalLayoutName
                     )
+
+                    return keyboardLayout
                 } else {
                     android.util.Log.e("KeyboardLayoutParser", "No layer data found in layout")
                 }
@@ -379,7 +396,8 @@ object KeyboardLayoutParser {
             totalLayers = baseLayout.totalLayers,
             version = maxOf(currentLayout.version, newLayout.version),
             layerNames = mergedLayerNames,
-            layerIndexToNameMap = mergedLayerNames.mapIndexed { index, name -> index to name }.toMap()
+            layerIndexToNameMap = mergedLayerNames.mapIndexed { index, name -> index to name }.toMap(),
+            keyboardName = baseLayout.keyboardName ?: otherLayout.keyboardName
         )
     }
 }

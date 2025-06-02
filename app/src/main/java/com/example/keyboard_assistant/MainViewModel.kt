@@ -41,8 +41,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _syncTargetDeviceName = MutableStateFlow<String?>(null)
     val syncTargetDeviceName = _syncTargetDeviceName.asStateFlow()
-    
-    private val _selectedPhysicalLayout = MutableStateFlow<String?>("ninjia-keyboard-v1")
+
+    private val _selectedPhysicalLayout = MutableStateFlow<String?>(null)
     val selectedPhysicalLayout = _selectedPhysicalLayout.asStateFlow()
 
     private val _showDeviceSelectionDialog = MutableStateFlow(false)
@@ -58,7 +58,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Load saved sync target device
         _syncTargetDevice.value = prefs.getString("syncTargetDevice", null)
         _syncTargetDeviceName.value = prefs.getString("syncTargetDeviceName", null)
-        _selectedPhysicalLayout.value = prefs.getString("selectedPhysicalLayout", "ninjia-keyboard-v1")
+        _selectedPhysicalLayout.value = prefs.getString("selectedPhysicalLayout", null)
 
         // Observe BLE connection state
         viewModelScope.launch {
@@ -152,7 +152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             KeycodeParser.parseKeycodeData(keycodesData)
             _keycodesLoaded.value = KeycodeParser.isInitialized()
 
-            // Now parse the layout
+            // Now parse the layout - this returns a KeyboardLayout with keyboardName field
             val layout = KeyboardLayoutParser.parse(
                 layoutData,
                 keycodesData,
@@ -161,6 +161,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             // Update parsed keyboard layout
             if (layout != null) {
+                // Use the extracted physical layout name if available
+                if (layout.keyboardName != null) {
+                    _selectedPhysicalLayout.value = layout.keyboardName
+                    // Save to preferences
+                    prefs.edit().putString("selectedPhysicalLayout", layout.keyboardName).apply()
+                    Log.d(TAG, "Using physical layout from JSON: ${layout.keyboardName}")
+                }
+
                 _keyboardState.value = _keyboardState.value.copy(
                     keyboardLayout = layout,
                     modifiedKeysCount = layout.keys.count { it.isModified },
@@ -399,8 +407,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Need both layout and keycode data to merge layouts
         if (currentState?.keycodesData == null) return
 
-        // Parse the new layout from the device
+        // Parse the new layout from the device - returns KeyboardLayout with keyboardName field
         val newLayout = KeyboardLayoutParser.parse(newLayoutData, currentState.keycodesData, _totalLayers.value) ?: return
+
+        // Update physical layout if provided in the new layout
+        if (newLayout.keyboardName != null) {
+            _selectedPhysicalLayout.value = newLayout.keyboardName
+            // Save to preferences
+            prefs.edit().putString("selectedPhysicalLayout", newLayout.keyboardName).apply()
+            Log.d(TAG, "Updated physical layout from sync conflict: ${newLayout.keyboardName}")
+        }
 
         // Merge the layouts (taking the higher version and our modified keys)
         val mergedLayout = KeyboardLayoutParser.mergeLayouts(currentLayout, newLayout)
@@ -421,10 +437,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Save to preferences
         prefs.edit().putString("selectedPhysicalLayout", layoutName).apply()
     }
-    
+
     /**
      * Add a new physical keyboard layout from JSON string
-     * 
+     *
      * @param json The JSON string containing the keyboard dimensions data
      * @return The name of the added layout, or null if parsing failed
      */
@@ -436,7 +452,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         return layoutName
     }
-    
+
     /**
      * Get all available physical keyboard layouts
      */

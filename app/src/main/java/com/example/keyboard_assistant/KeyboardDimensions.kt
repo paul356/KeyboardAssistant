@@ -80,7 +80,7 @@ object KeyboardDimensionsRepository {
             val name = jsonObject.getString("name")
             val dimensionsArray = jsonObject.getJSONArray("dimensions")
 
-            // Define scaling factor: 1 keyboard unit = 60f
+            // Define scaling factor: 1 keyboard unit = 120f
             val scaleFactor = 120f
 
             // Parse dimensions array rows

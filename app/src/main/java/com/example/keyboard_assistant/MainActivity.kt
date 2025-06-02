@@ -215,10 +215,8 @@ fun SimplifiedMainScreen(
     // Track long press state
     var isLongPressing by remember { mutableStateOf(false) }
 
-    // Set default physical layout to "ninja-keyboard-v1" on first composition
-    LaunchedEffect(Unit) {
-        viewModel.setPhysicalLayout("ninja-keyboard-v1")
-    }
+    // No longer setting hardcoded default physical layout
+    // The layout will be determined from the "keyboard-name" field in the JSON
 
     Column(
         modifier = modifier
@@ -232,16 +230,12 @@ fun SimplifiedMainScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            // Get the selected physical layout name
-            val physicalLayoutName by viewModel.selectedPhysicalLayout.collectAsState()
-            
             KeyboardLayoutView(
                 keyboardLayout = keyboardState.keyboardLayout,
                 currentLayer = currentLayer,
                 totalLayers = totalLayers,
                 onLayerChange = { viewModel.setCurrentLayer(it) },
                 onKeyClick = { viewModel.selectKey(it) },
-                physicalLayoutName = physicalLayoutName,
                 modifier = Modifier.fillMaxSize()
             )
         }

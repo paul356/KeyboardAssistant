@@ -110,7 +110,6 @@ fun KeyboardLayoutView(
     totalLayers: Int,
     onLayerChange: (Int) -> Unit,
     onKeyClick: (KeyboardKey) -> Unit,
-    physicalLayoutName: String? = null,
     modifier: Modifier = Modifier
 ) {
     if (keyboardLayout == null) {
@@ -139,9 +138,9 @@ fun KeyboardLayoutView(
     // State for auto-hide functionality
     var isScrollbarVisible by remember { mutableStateOf(false) }
 
-    // Get physical layout if available
-    val physicalLayout = if (!physicalLayoutName.isNullOrBlank()) {
-        KeyboardDimensionsRepository.getLayout(physicalLayoutName)
+    // Get physical layout if available from the keyboard layout's keyboardName field
+    val physicalLayout = if (!keyboardLayout.keyboardName.isNullOrBlank()) {
+        KeyboardDimensionsRepository.getLayout(keyboardLayout.keyboardName)
     } else {
         null
     }
@@ -166,9 +165,9 @@ fun KeyboardLayoutView(
                 // First try the specified layout
                 physicalLayout != null -> physicalLayout
 
-                                          // Then try the default "ninjia-keyboard-v1" layout
-                                          KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1") != null ->
-                KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1")
+                // Then try the common "ninjia-keyboard-v1" layout as fallback
+                KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1") != null ->
+                    KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1")
 
                 // Finally, if there's any layout available, use the first one
                 availableLayouts.isNotEmpty() -> availableLayouts.values.first()
