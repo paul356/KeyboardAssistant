@@ -1,5 +1,9 @@
 package com.example.keyboard_assistant
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -75,7 +79,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
@@ -86,7 +90,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.material3.ripple
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.geometry.center
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.gestures.ScrollableDefaults
@@ -343,22 +351,26 @@ fun LayerSelector(
 
     // Show scrollbar when there are multiple layers
     if (totalLayers > 1) {
-        Box(modifier = modifier) {
-            // Full scrollbar background with transparency (only when visible) - positioned behind indicator
-            if (scrollbarAlpha > 0f) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .width(48.dp)
-                        .align(Alignment.CenterEnd)
-                        .background(
-                            MaterialTheme.colorScheme.surface.copy(alpha = scrollbarAlpha),
-                            shape = MaterialTheme.shapes.medium
-                        )
-                        .padding(top = 6.dp, bottom = 6.dp, start = 6.dp, end = 6.dp),
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.Top
-                ) {
+        Box(modifier = modifier) {                // Full scrollbar background with modern glass effect
+                if (scrollbarAlpha > 0f) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(48.dp)
+                            .align(Alignment.CenterEnd)
+                            .background(
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = scrollbarAlpha * 0.8f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = scrollbarAlpha * 0.3f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(top = 6.dp, bottom = 6.dp, start = 6.dp, end = 6.dp),
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.Top
+                    ) {
                     // Space to align with the always-visible indicator
                     Spacer(modifier = Modifier.height(12.dp)) // Match the padding of the always-visible indicator
 
@@ -376,24 +388,36 @@ fun LayerSelector(
                         val maxHeight = this.maxHeight
 
                         Column(
-                            modifier = Modifier.fillMaxHeight(),
-                            verticalArrangement = Arrangement.SpaceBetween
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(vertical = 2.dp),
+                            verticalArrangement = Arrangement.SpaceEvenly
                         ) {
                             for (i in totalLayers - 1 downTo 0) {
                                 Box(
                                     modifier = Modifier
-                                        .size(width = 27.dp, height = maxHeight / totalLayers)
+                                        .width(27.dp)
+                                        .weight(1f)
                                         .clickable {
                                             onLayerChange(i)
                                             onVisibilityChange(true) // Show scrollbar when interacting
                                             timerKey++ // Restart the timer
                                         }
                                         .background(
-                                            if (i == currentLayer)
+                                            color = if (i == currentLayer) {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+                                            },
+                                            shape = RoundedCornerShape(8.dp)
+                                        )
+                                        .border(
+                                            width = if (i == currentLayer) 1.dp else 0.5.dp,
+                                            color = if (i == currentLayer)
                                                 MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
                                             else
-                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                            shape = MaterialTheme.shapes.small
+                                                MaterialTheme.colorScheme.outline.copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(8.dp)
                                         )
                                         .padding(4.dp),
                                     contentAlignment = Alignment.Center
@@ -415,16 +439,19 @@ fun LayerSelector(
                 }
             }
 
-            // Always visible layer indicator with 50% transparency and 75% size - positioned in front
+            // Always visible layer indicator with modern glass effect
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 9.dp, end = 6.dp)
-                    .size(27.dp) // 75% of original 36.dp
+                    .size(30.dp) // Slightly larger for better visibility
                     .clip(CircleShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
-                        indication = null
+                        indication = ripple(
+                            bounded = true,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
+                        )
                     ) {
                         // Show full scrollbar when indicator is tapped
                         onVisibilityChange(true)
@@ -432,35 +459,35 @@ fun LayerSelector(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                // Dark circular background with 50% transparency
+                // Simple circular background
                 Canvas(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     val center = size.center
                     val radius = size.minDimension / 2
 
-                    // Draw dark background circle with 50% transparency
+                    // Draw simple background circle
                     drawCircle(
-                        color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.5f),
+                        color = Color(0xFF666666),
                         radius = radius,
                         center = center
                     )
 
-                    // Draw white stroke with 50% transparency
+                    // Draw simple border
                     drawCircle(
-                        color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.5f),
+                        color = Color.White.copy(alpha = 0.3f),
                         radius = radius,
                         center = center,
-                        style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                        style = Stroke(width = 1.dp.toPx())
                     )
                 }
 
-                // White text on top with 50% transparency
+                // Simple text styling
                 Text(
                     text = "$currentLayer",
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White.copy(alpha = 0.5f)
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = Color.White,
+                        fontSize = 12.sp
                     ),
                     textAlign = TextAlign.Center
                 )
@@ -1047,119 +1074,118 @@ private fun DrawScope.drawKey(
     val keyCode = key.layerCodes[currentLayer] ?: ""
     val label = key.displayLabels[currentLayer] ?: keyCode
 
-    // Determine key color based on function type (BS, MT, LT, etc.)
+    // Simple key color system
     val keyFunction = keyCode.split(" ").firstOrNull() ?: ""
-    val keyColor = when(keyFunction) {
-        "BS" -> Color.LightGray.copy(alpha = 0.7f)
-        "MT" -> Color(0xFF90CAF9) // Light blue
-        "TO" -> Color(0xFFA5D6A7) // Light green
-        "FT" -> Color(0xFFFFCC80) // Light orange
-        else -> key.color ?: Color.White
+    val (keyColor, isSpecialKey) = when(keyFunction) {
+        "BS" -> Pair(Color(0xFFF8F9FA), false) // Light gray for basic codes (same as regular keys)
+        "MT" -> Pair(Color(0xFF1E88E5), true) // Blue for mod-tap
+        "LT" -> Pair(Color(0xFF43A047), true) // Green for layer-tap
+        "MO" -> Pair(Color(0xFF8E24AA), true) // Purple for momentary
+        "TO" -> Pair(Color(0xFF7CB342), true) // Lime for toggle
+        "FT" -> Pair(Color(0xFFF57C00), true) // Orange for feature
+        else -> Pair(Color(0xFFFF9800), true) // Warning amber/orange for unknown key codes
     }
 
-    // Create a path for the key shape
+    // Create rounded corners for modern key appearance
+    val cornerRadius = 8.dp.toPx()
+    val keySpacing = 3.dp.toPx() // Increased spacing between keys for cleaner look
+
+    // Calculate key bounds with spacing
+    val minX = keyDimension.corners.minOf { it.x * scaleFactor }.dp.toPx() + keySpacing
+    val maxX = keyDimension.corners.maxOf { it.x * scaleFactor }.dp.toPx() - keySpacing
+    val minY = keyDimension.corners.minOf { it.y * scaleFactor }.dp.toPx() + keySpacing
+    val maxY = keyDimension.corners.maxOf { it.y * scaleFactor }.dp.toPx() - keySpacing
+
+    // Create rounded rectangle path
     val keyPath = Path()
-    keyDimension.corners.forEachIndexed { index, corner ->
-        // Apply scale factor to already-dp coordinates from keyDimension
-        // Then convert from dp to pixels for Canvas drawing
-        val scaledXPx = (corner.x * scaleFactor).dp.toPx()
-        val scaledYPx = (corner.y * scaleFactor).dp.toPx()
+    keyPath.addRoundRect(
+        androidx.compose.ui.geometry.RoundRect(
+            left = minX,
+            top = minY,
+            right = maxX,
+            bottom = maxY,
+            radiusX = cornerRadius,
+            radiusY = cornerRadius
+        )
+    )
 
-        if (index == 0) {
-            keyPath.moveTo(scaledXPx, scaledYPx)
-        } else {
-            keyPath.lineTo(scaledXPx, scaledYPx)
-        }
-    }
-    keyPath.close()
+    // Simple shadow for depth
+    val shadowPath = Path()
+    shadowPath.addRoundRect(
+        androidx.compose.ui.geometry.RoundRect(
+            left = minX + 1.dp.toPx(),
+            top = minY + 2.dp.toPx(),
+            right = maxX + 1.dp.toPx(),
+            bottom = maxY + 2.dp.toPx(),
+            radiusX = cornerRadius,
+            radiusY = cornerRadius
+        )
+    )
 
-    // Draw key with shadow effect first
+    // Draw shadow
     drawPath(
-        path = keyPath,
-        color = Color.Black.copy(alpha = 0.2f),
+        path = shadowPath,
+        color = Color.Black.copy(alpha = 0.1f),
         style = Fill
     )
 
-    // Offset slightly for shadow effect - convert shadow offset to pixels too
-    val shadowOffsetPx = 1.dp.toPx()
-    val shadowPath = Path()
-    keyDimension.corners.forEachIndexed { index, corner ->
-        val scaledXPx = (corner.x * scaleFactor).dp.toPx() - shadowOffsetPx
-        val scaledYPx = (corner.y * scaleFactor).dp.toPx() - shadowOffsetPx
-
-        if (index == 0) {
-            shadowPath.moveTo(scaledXPx, scaledYPx)
-        } else {
-            shadowPath.lineTo(scaledXPx, scaledYPx)
-        }
-    }
-    shadowPath.close()
-
-    // Draw the key shape over the shadow
+    // Draw the main key with solid color
     drawPath(
-        path = shadowPath,
+        path = keyPath,
         color = keyColor,
         style = Fill
     )
 
-    // Add a border to make the key stand out
+    // Add subtle border
     drawPath(
-        path = shadowPath,
-        color = Color.Gray.copy(alpha = 0.5f),
-        style = Stroke(width = 1.5.dp.toPx())
+        path = keyPath,
+        color = Color(0xFFE2E8F0),
+        style = Stroke(width = 1.dp.toPx())
     )
 
-    // Calculate the center position for the label - convert to pixels
-    val centerXPx = (keyDimension.center.x * scaleFactor).dp.toPx() - shadowOffsetPx
-    val centerYPx = (keyDimension.center.y * scaleFactor).dp.toPx() - shadowOffsetPx
+    // Calculate the center position for the label
+    val centerXPx = (keyDimension.center.x * scaleFactor).dp.toPx()
+    val centerYPx = (keyDimension.center.y * scaleFactor).dp.toPx()
 
-    // Draw the label
+    // Simple label drawing
     drawIntoCanvas { canvas ->
-        // Get key dimensions (already in dp units, scaled again by scaleFactor)
-        // Convert to pixels for proper font sizing calculations
+        // Get key dimensions for font sizing
         val keyWidthPx = (keyDimension.width * scaleFactor).dp.toPx()
         val keyHeightPx = (keyDimension.height * scaleFactor).dp.toPx()
 
-        // Log font scaling values for debugging
-        android.util.Log.d("KeyboardUI", "Key dimensions for font scaling: width=${keyWidthPx}px, height=${keyHeightPx}px")
-
-        // Adaptive font sizing - The smaller the key or longer the text, the smaller the font
-        val baseFontSize = 14.sp.toPx()
+        // Simple font sizing
+        val baseFontSize = 16.sp.toPx()
         val minDimension = minOf(keyWidthPx, keyHeightPx)
 
-        // Calculate font size based on both key size and text length
-        val lengthAdjustment = if (label.length > 1) {
-            // Reduce size for longer text
-            1.0f - (minOf(label.length, 8) - 1) * 0.1f
-        } else {
-            // Keep full size for single characters
-            1.0f
+        // Simple length adjustment
+        val lengthAdjustment = when {
+            label.length <= 2 -> 1.0f
+            label.length <= 4 -> 0.8f
+            else -> 0.6f
         }
 
-        // Calculate final font size with multiple factors
-        // 1. Don't exceed 40% of the key's smallest dimension
-        // 2. Apply length adjustment
-        // 3. Don't exceed the base font size
+        // Calculate final font size
         val fontSize = minOf(
             baseFontSize,
             minDimension * 0.4f * lengthAdjustment
-        )
+        ).coerceAtLeast(10f)
 
-        // Prepare paint object
+        // Simple paint configuration
         val paint = Paint().apply {
-            color = Color.Black.toArgb()
-            textSize = maxOf(fontSize, 8f)  // Ensure minimum readability
+            color = if (isSpecialKey) Color.White.toArgb() else Color(0xFF4A5568).toArgb()
+            textSize = fontSize
             textAlign = Paint.Align.CENTER
-
-            // Make small text and symbols bold for better visibility
-            isFakeBoldText = label.length <= 2 || fontSize < 12f
+            isAntiAlias = true
+            typeface = android.graphics.Typeface.DEFAULT
         }
 
-        // Android's drawText positions the text baseline at y coordinate
-        // Need to offset to center vertically
-        val textOffset = paint.textSize / 3  // Approximation for text baseline offset
+        // Calculate text positioning
+        val textMetrics = Paint.FontMetrics()
+        paint.getFontMetrics(textMetrics)
+        val textHeight = textMetrics.descent - textMetrics.ascent
+        val textOffset = textHeight / 2 - textMetrics.descent
 
-        // Draw the text centered on the key - use pixel coordinates
+        // Draw the text centered on the key
         canvas.nativeCanvas.drawText(
             label,
             centerXPx,
@@ -1186,6 +1212,11 @@ private fun KeyboardContent(
 
         // Draw the keyboard background with Canvas
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Transparent background to show phone's theme through the 3dp spacing
+            drawRect(
+                color = Color.Transparent,
+                size = size
+            )
         // For each row in the physical layout
         actualPhysicalLayout.dimensions.forEachIndexed { _, dimensionRow ->
             // For each key dimension in this row
@@ -1231,6 +1262,19 @@ private fun KeyboardContent(
                 val isVisible = keyLeftEdge < containerWidth.value && keyRightEdge > 0
 
                 if (isVisible) {
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val isPressed by interactionSource.collectIsPressedAsState()
+
+                    // Animated scale for press feedback
+                    val scale by animateFloatAsState(
+                        targetValue = if (isPressed) 0.95f else 1f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessHigh
+                        ),
+                        label = "key_press_scale"
+                    )
+
                     Box(
                         modifier = Modifier
                             .offset(
@@ -1241,19 +1285,30 @@ private fun KeyboardContent(
                                 width = keyWidth.dp,
                                 height = keyHeight.dp
                             )
-                            .clickable {
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                compositingStrategy = CompositingStrategy.Offscreen
+                            }
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = ripple(
+                                    bounded = true,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                                )
+                            ) {
                                 android.util.Log.d("KeyboardUI", "Clicked key at layoutPosition=${keyDimension.layoutPosition}, row=${key.row}, col=${key.column}")
 
                                 // Create a debug notification to track which key is being clicked
-                            val currentLayerCode = key.layerCodes[currentLayer] ?: "none"
-                            val currentLabel = key.displayLabels[currentLayer] ?: currentLayerCode
+                                val currentLayerCode = key.layerCodes[currentLayer] ?: "none"
+                                val currentLabel = key.displayLabels[currentLayer] ?: currentLayerCode
 
-                            android.util.Log.d("KeyboardUI", "Current layer=$currentLayer, keycode=$currentLayerCode, label=$currentLabel")
+                                android.util.Log.d("KeyboardUI", "Current layer=$currentLayer, keycode=$currentLayerCode, label=$currentLabel")
 
-                            // Pass the key to the click handler
-                            onKeyClick(key)
-                        }
-                )
+                                // Pass the key to the click handler
+                                onKeyClick(key)
+                            }
+                    )
             } else {
                 // This indicates a bug - log error for investigation
                 android.util.Log.e("KeyboardUI", "BUG: No key found in layoutPosToKeyMap for layoutPosition=${keyDimension.layoutPosition}. " +
