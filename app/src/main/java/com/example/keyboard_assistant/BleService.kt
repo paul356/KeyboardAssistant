@@ -105,20 +105,25 @@ class BleService(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun startScan() {
         if (!hasRequiredPermissions()) {
+            Log.e(TAG, "startScan failed: Missing required permissions")
             _connectionState.value = BleConnectionState.Error("Missing permissions")
             return
         }
 
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+            Log.e(TAG, "startScan failed: Bluetooth adapter is null or disabled")
             _connectionState.value = BleConnectionState.Error("Bluetooth disabled")
             return
         }
 
+        Log.d(TAG, "Starting BLE scan...")
         _connectionState.value = BleConnectionState.Scanning()
 
         try {
             bluetoothScanner?.startScan(scanCallback)
+            Log.d(TAG, "BLE scan started successfully")
         } catch (e: Exception) {
+            Log.e(TAG, "startScan failed with exception: ${e.message}", e)
             _connectionState.value = BleConnectionState.Error("Scan error: ${e.message}")
         }
     }
@@ -131,8 +136,10 @@ class BleService(private val context: Context) {
 
         val devices = (_connectionState.value as? BleConnectionState.Scanning)?.devices ?: emptyList()
         if (devices.isEmpty()) {
+            Log.w(TAG, "stopScan: No devices found during scan")
             _connectionState.value = BleConnectionState.Error("No devices found")
         } else {
+            Log.d(TAG, "stopScan: Found ${devices.size} devices, returning to disconnected state")
             _connectionState.value = BleConnectionState.Disconnected
         }
     }
@@ -140,9 +147,12 @@ class BleService(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun connectToDevice(deviceAddress: String, deviceName: String? = null) {
         if (!hasRequiredPermissions()) {
+            Log.e(TAG, "connectToDevice failed: Missing required permissions")
             _connectionState.value = BleConnectionState.Error("Missing permissions")
             return
         }
+
+        Log.d(TAG, "Attempting to connect to device: $deviceAddress (name: $deviceName)")
 
         // Try to find the device in our discovered devices to get the name
         val devices = (_connectionState.value as? BleConnectionState.Scanning)?.devices ?: emptyList()
@@ -155,6 +165,7 @@ class BleService(private val context: Context) {
 
         if (device != null) {
             try {
+                Log.d(TAG, "Initiating GATT connection to ${device.address}")
                 // Connect with the appropriate transport method
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -165,6 +176,7 @@ class BleService(private val context: Context) {
                 // Add a connection timeout - reduced to 5 seconds
                 handler.postDelayed({
                     if (_connectionState.value is BleConnectionState.Connecting) {
+                        Log.e(TAG, "Connection timeout after 5 seconds for device: $deviceAddress")
                         _connectionState.value = BleConnectionState.Error("Connection timeout")
 
                         // Clean up GATT connection
@@ -175,23 +187,32 @@ class BleService(private val context: Context) {
 
                 // Try to create a bond immediately if not already bonded
                 if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                    Log.d(TAG, "Device not bonded, attempting to create bond...")
                     val bondResult = device.createBond()
 
                     if (bondResult) {
+                        Log.d(TAG, "Bond creation initiated successfully")
                         isBonding = true
 
                         // Set a timeout for bonding
                         handler.postDelayed({
                             if (isBonding) {
+                                Log.w(TAG, "Bonding timeout after ${BOND_TIMEOUT_MS}ms")
                                 isBonding = false
                             }
                         }, BOND_TIMEOUT_MS)
+                    } else {
+                        Log.w(TAG, "Failed to initiate bonding process")
                     }
+                } else {
+                    Log.d(TAG, "Device already bonded")
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "connectToDevice failed with exception: ${e.message}", e)
                 _connectionState.value = BleConnectionState.Error("Connection error: ${e.message}")
             }
         } else {
+            Log.e(TAG, "connectToDevice failed: Device not found for address: $deviceAddress")
             _connectionState.value = BleConnectionState.Error("Device not found")
         }
     }
@@ -241,6 +262,7 @@ class BleService(private val context: Context) {
         }
 
         override fun onScanFailed(errorCode: Int) {
+            Log.e(TAG, "BLE scan failed with error code: $errorCode")
             _connectionState.value = BleConnectionState.Error("Scan failed: $errorCode")
         }
     }
@@ -249,32 +271,41 @@ class BleService(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val deviceAddress = gatt.device.address
+            Log.d(TAG, "onConnectionStateChange: status=$status, newState=$newState, address=$deviceAddress")
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    Log.d(TAG, "Device successfully connected: $deviceAddress")
                     // Check bond state before proceeding
                     val bondState = gatt.device.bondState
+                    Log.d(TAG, "Device bond state: $bondState")
 
                     if (bondState == BluetoothDevice.BOND_BONDED) {
+                        Log.d(TAG, "Device is bonded, proceeding with MTU request")
                         isBonding = false
 
                         // Request larger MTU to handle larger characteristic values
                         gatt.requestMtu(MAX_MTU_SIZE)
 
                     } else if (bondState == BluetoothDevice.BOND_BONDING) {
+                        Log.d(TAG, "Device is currently bonding, waiting...")
                         isBonding = true
                         // Wait for bonding to complete
                     } else {
+                        Log.d(TAG, "Device not bonded, attempting to create bond")
                         // Try creating a bond if not already bonded
                         val bondResult = gatt.device.createBond()
                         if (bondResult) {
+                            Log.d(TAG, "Bond creation initiated")
                             isBonding = true
                         } else {
+                            Log.w(TAG, "Bond creation failed, proceeding without bonding")
                             // Proceed without bonding if createBond fails
                             gatt.requestMtu(MAX_MTU_SIZE)
                         }
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    Log.d(TAG, "Device disconnected: $deviceAddress")
                     _connectionState.value = BleConnectionState.Disconnected
                     isBonding = false
                     pendingRead = null
@@ -283,12 +314,19 @@ class BleService(private val context: Context) {
                     gatt.close()
                 }
             } else {
+                Log.e(TAG, "Connection state change failed: status=$status, newState=$newState, address=$deviceAddress")
                 gatt.close()
                 _connectionState.value = BleConnectionState.Error("Connection error: $status")
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "MTU change failed: status=$status")
+                _connectionState.value = BleConnectionState.Error("MTU change failed: $status")
+                return
+            }
+
             val deviceAddress = gatt.device.address
             val deviceName = getCurrentDeviceName()
             _connectionState.value = BleConnectionState.DiscoveringServices(deviceAddress, deviceName)
@@ -324,13 +362,14 @@ class BleService(private val context: Context) {
                     } else {
                         // Otherwise start normal characteristic read
                         startNextRead()
+                    }                    } else {
+                        Log.e(TAG, "Target service not found. Available services:")
+                        _connectionState.value = BleConnectionState.Error("Target service not found")
                     }
                 } else {
-                    _connectionState.value = BleConnectionState.Error("Target service not found")
+                    Log.e(TAG, "Service discovery failed: status=$status")
+                    _connectionState.value = BleConnectionState.Error("Service discovery failed: $status")
                 }
-            } else {
-                _connectionState.value = BleConnectionState.Error("Service discovery failed: $status")
-            }
         }
 
         // Single implementation of onCharacteristicRead callback
@@ -391,20 +430,25 @@ class BleService(private val context: Context) {
                        status == 0x85 /* GATT_INSUFFICIENT_ENCRYPTION */ ||
                        status == 0x86 /* Bonding required */) {
 
+                Log.w(TAG, "Characteristic read requires authentication/encryption/bonding. Status: $status")
                 pendingRead = characteristic
 
                 if (gatt.device.bondState != BluetoothDevice.BOND_BONDED) {
+                    Log.d(TAG, "Attempting to create bond for authentication")
                     gatt.device.createBond()
                     isBonding = true
                 }
             } else {
+                Log.e(TAG, "Characteristic read failed. UUID: ${characteristic.uuid}, status: $status")
                 // Retry logic for failed reads
                 if (readRetryCount < MAX_READ_RETRIES) {
+                    Log.w(TAG, "Retrying characteristic read. Attempt ${readRetryCount + 1}/${MAX_READ_RETRIES}")
                     handler.postDelayed({
                         readRetryCount++
                         readCharacteristicWithRetry(gatt, characteristic)
                     }, 1000)
                 } else {
+                    Log.e(TAG, "Max read retries reached for characteristic: ${characteristic.uuid}")
                     // Move to next characteristic
                     currentReading = null
                     startNextRead()
@@ -557,11 +601,13 @@ class BleService(private val context: Context) {
 
                     readCharacteristicWithRetry(gatt, characteristic)
                 } else {
+                    Log.e(TAG, "Characteristic not found for UUID: $nextUuid")
                     _connectionState.value = BleConnectionState.Error("Characteristic not found")
                     currentReading = null
                     startNextRead()
                 }
             } else {
+                Log.e(TAG, "Service not found for UUID: $serviceUuid")
                 _connectionState.value = BleConnectionState.Error("Service not found")
                 currentReading = null
             }
@@ -569,8 +615,11 @@ class BleService(private val context: Context) {
             // All characteristics have been processed
             // Use our cached data to create the Connected state
             if (cachedLayoutData == null && cachedKeycodesData == null) {
+                Log.e(TAG, "Failed to read any data from device")
                 _connectionState.value = BleConnectionState.Error("Failed to read data")
             } else {
+                Log.d(TAG, "All characteristics read, moving to Connected state")
+                Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars")
                 val deviceName = getCurrentDeviceName()
                 _connectionState.value = BleConnectionState.Connected(
                     deviceAddress = deviceAddress,
@@ -587,10 +636,13 @@ class BleService(private val context: Context) {
         // Set read timeout
         handler.postDelayed({
             if (currentReading == characteristic.uuid) {
+                Log.w(TAG, "Read timeout for characteristic: ${characteristic.uuid}")
                 if (readRetryCount < MAX_READ_RETRIES) {
+                    Log.w(TAG, "Retrying read due to timeout. Attempt ${readRetryCount + 1}/${MAX_READ_RETRIES}")
                     readRetryCount++
                     readCharacteristicWithRetry(gatt, characteristic)
                 } else {
+                    Log.e(TAG, "Max read retries reached due to timeout for characteristic: ${characteristic.uuid}")
                     currentReading = null
                     startNextRead()
                 }
@@ -661,6 +713,7 @@ class BleService(private val context: Context) {
         }
 
         if (!writeSuccess) {
+            Log.e(TAG, "Failed to write offset for characteristic: ${characteristic.uuid}")
             pendingOffsetWrite = false
             tryDirectRead(gatt, characteristic)
         }
@@ -668,33 +721,44 @@ class BleService(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun tryDirectRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        Log.d(TAG, "Attempting direct read of characteristic: ${characteristic.uuid}")
         val result = gatt.readCharacteristic(characteristic)
 
         if (!result) {
+            Log.w(TAG, "Direct read failed for characteristic: ${characteristic.uuid}")
             val bondState = gatt.device.bondState
+            Log.d(TAG, "Device bond state during failed read: $bondState")
 
             if (bondState != BluetoothDevice.BOND_BONDED) {
                 // If not bonded, try bonding first
+                Log.d(TAG, "Device not bonded, attempting to create bond for read access")
                 pendingRead = characteristic
                 val bondResult = gatt.device.createBond()
                 if (bondResult) {
+                    Log.d(TAG, "Bond creation initiated for read access")
                     isBonding = true
                     return // Wait for bonding to complete
+                } else {
+                    Log.e(TAG, "Failed to initiate bonding for read access")
                 }
             }
 
             if (readRetryCount < MAX_READ_RETRIES) {
+                Log.w(TAG, "Retrying direct read. Attempt ${readRetryCount + 1}/${MAX_READ_RETRIES}")
                 // Add a delay and retry
                 handler.postDelayed({
                     readRetryCount++
                     readCharacteristicWithRetry(gatt, characteristic)
                 }, 1000) // Wait 1 second before retry
             } else {
+                Log.e(TAG, "Max retries reached for direct read of characteristic: ${characteristic.uuid}")
                 // Max retries reached, skip this characteristic
                 handler.removeCallbacksAndMessages(null) // Cancel timeout
                 currentReading = null
                 startNextRead()
             }
+        } else {
+            Log.d(TAG, "Direct read initiated successfully for characteristic: ${characteristic.uuid}")
         }
     }
 
@@ -796,17 +860,23 @@ class BleService(private val context: Context) {
             val characteristic = pendingRead
 
             if (gatt != null && characteristic != null && device?.address == gatt.device.address) {
+                Log.d(TAG, "Retrying pending read after bonding success")
                 handler.postDelayed({
                     val result = gatt.readCharacteristic(characteristic)
 
                     if (!result) {
+                        Log.e(TAG, "Retry read failed after bonding, moving to next characteristic")
                         // If retry fails, continue with next
                         pendingRead = null
                         currentReading = null
                         startNextRead()
+                    } else {
+                        Log.d(TAG, "Retry read successful after bonding")
+                        pendingRead = null
                     }
                 }, 1000) // Wait a second before retrying
             } else {
+                Log.d(TAG, "No pending read, continuing with normal flow")
                 // Continue with normal flow
                 startNextRead()
             }
