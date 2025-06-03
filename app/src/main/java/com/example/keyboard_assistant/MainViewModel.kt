@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val TAG = "MainViewModel"
@@ -54,11 +56,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _discoveredDevices = MutableStateFlow<List<BluetoothDeviceInfo>>(emptyList())
     val discoveredDevices = _discoveredDevices.asStateFlow()
 
+    // Saved layout states
+    private val _savedLayouts = MutableStateFlow<List<SavedLayout>>(emptyList())
+    val savedLayouts = _savedLayouts.asStateFlow()
+
+    private val _showSavedLayoutsDialog = MutableStateFlow(false)
+    val showSavedLayoutsDialog = _showSavedLayoutsDialog.asStateFlow()
+
+    private val _showSaveLayoutDialog = MutableStateFlow(false)
+    val showSaveLayoutDialog = _showSaveLayoutDialog.asStateFlow()
+
     init {
         // Load saved sync target device
         _syncTargetDevice.value = prefs.getString("syncTargetDevice", null)
         _syncTargetDeviceName.value = prefs.getString("syncTargetDeviceName", null)
         _selectedPhysicalLayout.value = prefs.getString("selectedPhysicalLayout", null)
+        
+        // Load saved layouts
+        loadSavedLayouts()
 
         // Observe BLE connection state
         viewModelScope.launch {
@@ -172,7 +187,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _keyboardState.value = _keyboardState.value.copy(
                     keyboardLayout = layout,
                     modifiedKeysCount = layout.keys.count { it.isModified },
-                    syncStatus = SyncStatus.SYNCED
+                    syncStatus = SyncStatus.SYNCED,
+                    // Store original data for comparison
+                    originalLayoutData = layoutData,
+                    originalKeycodesData = keycodesData,
+                    originalKeyboardLayout = layout.copy(
+                        keys = layout.keys.map { it.copy(isModified = false, modifiedLayers = emptySet()) }
+                    )
                 )
 
                 // Update total layers if it's specified in the keycode data
@@ -211,11 +232,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateKeyCode(key: KeyboardKey, layer: Int, code: String) {
-        // Get the current keyboard layout
+        // Get the current keyboard layout and original layout for comparison
         val layout = _keyboardState.value.keyboardLayout ?: return
+        val originalLayout = _keyboardState.value.originalKeyboardLayout
 
-        // Check if the code is actually different (using layer index directly)
-        val isCodeDifferent = key.layerCodes[layer] != code
+        // Find the original key from the original layout for comparison
+        val originalKey = originalLayout?.keys?.find { it.row == key.row && it.column == key.column }
+        val originalKeyCode = originalKey?.layerCodes?.get(layer) ?: ""
+
+        // Check if the code is actually different from the original
+        val isCodeDifferentFromOriginal = originalKeyCode != code
 
         // Create a new updated key
         val updatedLayerCodes = key.layerCodes.toMutableMap().apply {
@@ -229,17 +255,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             this[layer] = displayLabel
         }
 
-        // Track which layer was modified
-        val updatedModifiedLayers = if (isCodeDifferent) {
+        // Track which layers are modified (compared to original)
+        val updatedModifiedLayers = if (isCodeDifferentFromOriginal) {
             key.modifiedLayers + layer
         } else {
-            key.modifiedLayers
+            key.modifiedLayers - layer // Remove from modified layers if reverted to original
         }
+
+        // Check if any layers are still modified
+        val hasAnyModifications = updatedModifiedLayers.isNotEmpty()
 
         val updatedKey = key.copy(
             layerCodes = updatedLayerCodes,
             displayLabels = updatedDisplayLabels,
-            isModified = isCodeDifferent,
+            isModified = hasAnyModifications,
             modifiedLayers = updatedModifiedLayers
         )
 
@@ -253,7 +282,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Create updated keyboard layout
         val updatedLayout = layout.copy(keys = updatedKeys)
-        val modifiedKeysCount = updatedKeys.count { it.isModified }
+        
+        // Calculate modified keys count by comparing each key with its original counterpart
+        val modifiedKeysCount = updatedKeys.count { key ->
+            val originalKey = originalLayout?.keys?.find { orig -> orig.row == key.row && orig.column == key.column }
+            if (originalKey == null) {
+                // If no original key found, consider it modified if it has any layer codes
+                key.layerCodes.isNotEmpty()
+            } else {
+                // Compare each layer with the original
+                key.layerCodes.any { (layerIndex, keyCode) ->
+                    originalKey.layerCodes[layerIndex] != keyCode
+                }
+            }
+        }
 
         // Update state
         _keyboardState.value = _keyboardState.value.copy(
@@ -463,5 +505,358 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         bleService.disconnect()
+    }
+
+    // Saved Layout Management Functions
+    
+    /**
+     * Load saved layouts from SharedPreferences
+     */
+    private fun loadSavedLayouts() {
+        try {
+            val savedLayoutsJson = prefs.getString("savedLayouts", "[]") ?: "[]"
+            val layouts = mutableListOf<SavedLayout>()
+            
+            val jsonArray = JSONArray(savedLayoutsJson)
+            for (i in 0 until jsonArray.length()) {
+                val layoutJson = jsonArray.getJSONObject(i)
+                val savedLayout = parseSavedLayoutFromJson(layoutJson)
+                if (savedLayout != null) {
+                    layouts.add(savedLayout)
+                }
+            }
+            
+            _savedLayouts.value = layouts.sortedByDescending { it.timestamp }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading saved layouts", e)
+            _savedLayouts.value = emptyList()
+        }
+    }
+    
+    /**
+     * Parse a SavedLayout from JSON
+     */
+    private fun parseSavedLayoutFromJson(json: JSONObject): SavedLayout? {
+        return try {
+            val name = json.getString("name")
+            val keyboardName = if (json.has("keyboardName")) json.getString("keyboardName") else null
+            val timestamp = json.getLong("timestamp")
+            val layoutJson = json.getJSONObject("keyboardLayout")
+            
+            // Parse the keyboard layout
+            val keyboardLayout = parseKeyboardLayoutFromJson(layoutJson)
+            if (keyboardLayout != null) {
+                SavedLayout(name, keyboardName, timestamp, keyboardLayout)
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing saved layout from JSON", e)
+            null
+        }
+    }
+    
+    /**
+     * Parse a KeyboardLayout from JSON
+     */
+    private fun parseKeyboardLayoutFromJson(json: JSONObject): KeyboardLayout? {
+        return try {
+            val rows = json.getInt("rows")
+            val columns = json.getInt("columns")
+            val totalLayers = json.getInt("totalLayers")
+            val version = json.optInt("version", 1)
+            val keyboardName = if (json.has("keyboardName")) json.getString("keyboardName") else null
+            
+            // Parse layer names
+            val layerNamesArray = json.getJSONArray("layerNames")
+            val layerNames = mutableListOf<String>()
+            for (i in 0 until layerNamesArray.length()) {
+                layerNames.add(layerNamesArray.getString(i))
+            }
+            
+            // Parse keys
+            val keysArray = json.getJSONArray("keys")
+            val keys = mutableListOf<KeyboardKey>()
+            for (i in 0 until keysArray.length()) {
+                val keyJson = keysArray.getJSONObject(i)
+                val key = parseKeyboardKeyFromJson(keyJson)
+                if (key != null) {
+                    keys.add(key)
+                }
+            }
+            
+            KeyboardLayout(
+                rows = rows,
+                columns = columns,
+                keys = keys,
+                totalLayers = totalLayers,
+                version = version,
+                layerNames = layerNames,
+                keyboardName = keyboardName
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing keyboard layout from JSON", e)
+            null
+        }
+    }
+    
+    /**
+     * Parse a KeyboardKey from JSON
+     */
+    private fun parseKeyboardKeyFromJson(json: JSONObject): KeyboardKey? {
+        return try {
+            val row = json.getInt("row")
+            val column = json.getInt("column")
+            val width = json.optDouble("width", 1.0).toFloat()
+            val height = json.optDouble("height", 1.0).toFloat()
+            val isModified = json.optBoolean("isModified", false)
+            
+            // Parse layer codes
+            val layerCodesJson = json.getJSONObject("layerCodes")
+            val layerCodes = mutableMapOf<Int, String>()
+            val layerCodesKeys = layerCodesJson.keys()
+            while (layerCodesKeys.hasNext()) {
+                val key = layerCodesKeys.next()
+                layerCodes[key.toInt()] = layerCodesJson.getString(key)
+            }
+            
+            // Parse display labels if present
+            val displayLabels = mutableMapOf<Int, String>()
+            if (json.has("displayLabels")) {
+                val displayLabelsJson = json.getJSONObject("displayLabels")
+                val displayLabelsKeys = displayLabelsJson.keys()
+                while (displayLabelsKeys.hasNext()) {
+                    val key = displayLabelsKeys.next()
+                    displayLabels[key.toInt()] = displayLabelsJson.getString(key)
+                }
+            }
+            
+            // Parse modified layers if present
+            val modifiedLayers = mutableSetOf<Int>()
+            if (json.has("modifiedLayers")) {
+                val modifiedLayersArray = json.getJSONArray("modifiedLayers")
+                for (i in 0 until modifiedLayersArray.length()) {
+                    modifiedLayers.add(modifiedLayersArray.getInt(i))
+                }
+            }
+            
+            KeyboardKey(
+                row = row,
+                column = column,
+                width = width,
+                height = height,
+                layerCodes = layerCodes,
+                displayLabels = displayLabels,
+                isModified = isModified,
+                modifiedLayers = modifiedLayers
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing keyboard key from JSON", e)
+            null
+        }
+    }
+    
+    /**
+     * Save the current keyboard layout with a given name
+     */
+    fun saveCurrentLayout(name: String) {
+        val currentLayout = _keyboardState.value.keyboardLayout
+        if (currentLayout == null || currentLayout.keys.isEmpty()) {
+            Log.w(TAG, "Cannot save empty layout")
+            return
+        }
+        
+        val savedLayout = SavedLayout(
+            name = name,
+            keyboardName = currentLayout.keyboardName,
+            timestamp = System.currentTimeMillis(),
+            keyboardLayout = currentLayout
+        )
+        
+        val currentLayouts = _savedLayouts.value.toMutableList()
+        
+        // Remove existing layout with same name if it exists
+        currentLayouts.removeAll { it.name == name }
+        
+        // Add new layout
+        currentLayouts.add(savedLayout)
+        
+        // Sort by timestamp (newest first)
+        val sortedLayouts = currentLayouts.sortedByDescending { it.timestamp }
+        
+        _savedLayouts.value = sortedLayouts
+        saveSavedLayoutsToPrefs()
+        
+        Log.d(TAG, "Saved layout: $name")
+    }
+    
+    /**
+     * Load a saved layout by name
+     */
+    fun loadSavedLayout(name: String) {
+        val savedLayout = _savedLayouts.value.find { it.name == name }
+        if (savedLayout != null) {
+            _keyboardState.value = _keyboardState.value.copy(
+                keyboardLayout = savedLayout.keyboardLayout,
+                syncStatus = SyncStatus.NOT_SYNCED
+            )
+            _totalLayers.value = savedLayout.keyboardLayout.totalLayers
+            _currentLayer.value = 0
+            
+            Log.d(TAG, "Loaded saved layout: $name")
+        } else {
+            Log.w(TAG, "Saved layout not found: $name")
+        }
+    }
+    
+    /**
+     * Delete a saved layout by name
+     */
+    fun deleteSavedLayout(name: String) {
+        val currentLayouts = _savedLayouts.value.toMutableList()
+        currentLayouts.removeAll { it.name == name }
+        _savedLayouts.value = currentLayouts
+        saveSavedLayoutsToPrefs()
+        
+        Log.d(TAG, "Deleted saved layout: $name")
+    }
+    
+    /**
+     * Save the current saved layouts to SharedPreferences
+     */
+    private fun saveSavedLayoutsToPrefs() {
+        try {
+            val jsonArray = JSONArray()
+            _savedLayouts.value.forEach { savedLayout ->
+                val layoutJson = savedLayoutToJson(savedLayout)
+                if (layoutJson != null) {
+                    jsonArray.put(layoutJson)
+                }
+            }
+            
+            prefs.edit().putString("savedLayouts", jsonArray.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error saving layouts to preferences", e)
+        }
+    }
+    
+    /**
+     * Convert a SavedLayout to JSON
+     */
+    private fun savedLayoutToJson(savedLayout: SavedLayout): JSONObject? {
+        return try {
+            val json = JSONObject()
+            json.put("name", savedLayout.name)
+            if (savedLayout.keyboardName != null) {
+                json.put("keyboardName", savedLayout.keyboardName)
+            }
+            json.put("timestamp", savedLayout.timestamp)
+            
+            val layoutJson = keyboardLayoutToJson(savedLayout.keyboardLayout)
+            if (layoutJson != null) {
+                json.put("keyboardLayout", layoutJson)
+                json
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error converting saved layout to JSON", e)
+            null
+        }
+    }
+    
+    /**
+     * Convert a KeyboardLayout to JSON
+     */
+    private fun keyboardLayoutToJson(layout: KeyboardLayout): JSONObject? {
+        return try {
+            val json = JSONObject()
+            json.put("rows", layout.rows)
+            json.put("columns", layout.columns)
+            json.put("totalLayers", layout.totalLayers)
+            json.put("version", layout.version)
+            if (layout.keyboardName != null) {
+                json.put("keyboardName", layout.keyboardName)
+            }
+            
+            // Layer names
+            val layerNamesArray = JSONArray()
+            layout.layerNames.forEach { layerNamesArray.put(it) }
+            json.put("layerNames", layerNamesArray)
+            
+            // Keys
+            val keysArray = JSONArray()
+            layout.keys.forEach { key ->
+                val keyJson = keyboardKeyToJson(key)
+                if (keyJson != null) {
+                    keysArray.put(keyJson)
+                }
+            }
+            json.put("keys", keysArray)
+            
+            json
+        } catch (e: Exception) {
+            Log.e(TAG, "Error converting keyboard layout to JSON", e)
+            null
+        }
+    }
+    
+    /**
+     * Convert a KeyboardKey to JSON
+     */
+    private fun keyboardKeyToJson(key: KeyboardKey): JSONObject? {
+        return try {
+            val json = JSONObject()
+            json.put("row", key.row)
+            json.put("column", key.column)
+            json.put("width", key.width)
+            json.put("height", key.height)
+            json.put("isModified", key.isModified)
+            
+            // Layer codes
+            val layerCodesJson = JSONObject()
+            key.layerCodes.forEach { (layer, code) ->
+                layerCodesJson.put(layer.toString(), code)
+            }
+            json.put("layerCodes", layerCodesJson)
+            
+            // Display labels
+            if (key.displayLabels.isNotEmpty()) {
+                val displayLabelsJson = JSONObject()
+                key.displayLabels.forEach { (layer, label) ->
+                    displayLabelsJson.put(layer.toString(), label)
+                }
+                json.put("displayLabels", displayLabelsJson)
+            }
+            
+            // Modified layers
+            if (key.modifiedLayers.isNotEmpty()) {
+                val modifiedLayersArray = JSONArray()
+                key.modifiedLayers.forEach { modifiedLayersArray.put(it) }
+                json.put("modifiedLayers", modifiedLayersArray)
+            }
+            
+            json
+        } catch (e: Exception) {
+            Log.e(TAG, "Error converting keyboard key to JSON", e)
+            null
+        }
+    }
+    
+    // Dialog management functions
+    fun showSavedLayoutsDialog() {
+        _showSavedLayoutsDialog.value = true
+    }
+    
+    fun hideSavedLayoutsDialog() {
+        _showSavedLayoutsDialog.value = false
+    }
+    
+    fun showSaveLayoutDialog() {
+        _showSaveLayoutDialog.value = true
+    }
+    
+    fun hideSaveLayoutDialog() {
+        _showSaveLayoutDialog.value = false
     }
 }

@@ -26,7 +26,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -143,6 +145,32 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
+
+                    // Saved Layouts Dialog
+                    if (viewModel.showSavedLayoutsDialog.collectAsState().value) {
+                        SavedLayoutsDialog(
+                            savedLayouts = viewModel.savedLayouts.collectAsState().value,
+                            onLoadLayout = { layoutName -> 
+                                viewModel.loadSavedLayout(layoutName)
+                                viewModel.hideSavedLayoutsDialog()
+                            },
+                            onDeleteLayout = { layoutName -> viewModel.deleteSavedLayout(layoutName) },
+                            onSaveNewLayout = { viewModel.showSaveLayoutDialog() },
+                            onDismiss = { viewModel.hideSavedLayoutsDialog() }
+                        )
+                    }
+
+                    // Save Layout Dialog
+                    if (viewModel.showSaveLayoutDialog.collectAsState().value) {
+                        SaveLayoutDialog(
+                            onSaveLayout = { layoutName -> 
+                                viewModel.saveCurrentLayout(layoutName)
+                                viewModel.hideSaveLayoutDialog()
+                                viewModel.hideSavedLayoutsDialog()
+                            },
+                            onDismiss = { viewModel.hideSaveLayoutDialog() }
+                        )
+                    }
                 }
             }
         }
@@ -242,25 +270,39 @@ fun SimplifiedMainScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Sync button at the bottom
-        SyncButton(
-            syncStatus = keyboardState.syncStatus,
-            isConnected = keyboardState.bleConnectionState is BleConnectionState.Connected,
-            hasSyncTarget = syncTargetDevice != null,
-            onClick = {
-                Log.d("MainActivity", "SyncButton onClick called")
-                viewModel.syncKeyboard()
-            },
-            onLongPress = {
-                Log.d("MainActivity", "SyncButton onLongPress called")
-                onLongPressSyncButton()
-            },
-            onPressStarted = { isLongPressing = true },
-            onPressEnded = { isLongPressing = false },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp)
-        )
+        // Buttons row - Sync and Saved Layouts buttons
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Sync button
+            SyncButton(
+                syncStatus = keyboardState.syncStatus,
+                isConnected = keyboardState.bleConnectionState is BleConnectionState.Connected,
+                hasSyncTarget = syncTargetDevice != null,
+                onClick = {
+                    Log.d("MainActivity", "SyncButton onClick called")
+                    viewModel.syncKeyboard()
+                },
+                onLongPress = {
+                    Log.d("MainActivity", "SyncButton onLongPress called")
+                    onLongPressSyncButton()
+                },
+                onPressStarted = { isLongPressing = true },
+                onPressEnded = { isLongPressing = false },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(60.dp)
+            )
+            
+            // Saved Layouts button
+            SavedLayoutsButton(
+                onClick = { viewModel.showSavedLayoutsDialog() },
+                modifier = Modifier
+                    .width(60.dp)
+                    .height(60.dp)
+            )
+        }
 
         // Status text - shows detailed information only when syncing or error
         Text(
@@ -487,6 +529,255 @@ fun DeviceSelectionDialog(
                     Text("Cancel")
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun SavedLayoutsButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .clickable { onClick() },
+        color = Color.White,
+        shape = MaterialTheme.shapes.small,
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Add,
+                contentDescription = "Saved Layouts",
+                tint = Color(0xFF1E88E5),
+                modifier = Modifier.size(24.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun SavedLayoutsDialog(
+    savedLayouts: List<SavedLayout>,
+    onLoadLayout: (String) -> Unit,
+    onDeleteLayout: (String) -> Unit,
+    onSaveNewLayout: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.width(360.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Saved Layouts",
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    
+                    Button(
+                        onClick = onSaveNewLayout,
+                        modifier = Modifier.size(40.dp),
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Save Current Layout",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                
+                Spacer(modifier = Modifier.height(16.dp))
+                
+                if (savedLayouts.isEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp)
+                    ) {
+                        Text(
+                            text = "No saved layouts",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(300.dp)
+                    ) {
+                        items(savedLayouts) { savedLayout ->
+                            SavedLayoutItem(
+                                savedLayout = savedLayout,
+                                onLoad = { onLoadLayout(savedLayout.name) },
+                                onDelete = { onDeleteLayout(savedLayout.name) }
+                            )
+                            if (savedLayout != savedLayouts.last()) {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+                
+                Spacer(modifier = Modifier.height(16.dp))
+                
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("Close")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SavedLayoutItem(
+    savedLayout: SavedLayout,
+    onLoad: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onLoad() }
+            .padding(vertical = 12.dp, horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = savedLayout.name,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            if (savedLayout.keyboardName != null) {
+                Text(
+                    text = "Keyboard: ${savedLayout.keyboardName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                text = "Saved: ${formatTimestamp(savedLayout.timestamp)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.size(40.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Delete,
+                contentDescription = "Delete Layout",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun SaveLayoutDialog(
+    onSaveLayout: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var layoutName by remember { mutableStateOf("") }
+    var showError by remember { mutableStateOf(false) }
+    
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .width(320.dp)
+            ) {
+                Text(
+                    text = "Save Layout",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.padding(bottom = 16.dp)
+                )
+                
+                OutlinedTextField(
+                    value = layoutName,
+                    onValueChange = { 
+                        layoutName = it
+                        showError = false
+                    },
+                    label = { Text("Layout Name") },
+                    singleLine = true,
+                    isError = showError,
+                    supportingText = if (showError) {
+                        { Text("Please enter a layout name") }
+                    } else null,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                
+                Spacer(modifier = Modifier.height(16.dp))
+                
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                    
+                    Spacer(modifier = Modifier.width(8.dp))
+                    
+                    Button(
+                        onClick = {
+                            if (layoutName.trim().isNotEmpty()) {
+                                onSaveLayout(layoutName.trim())
+                            } else {
+                                showError = true
+                            }
+                        }
+                    ) {
+                        Text("Save")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Format a timestamp to a readable string
+ */
+private fun formatTimestamp(timestamp: Long): String {
+    val now = System.currentTimeMillis()
+    val diff = now - timestamp
+    
+    return when {
+        diff < 60 * 1000 -> "Just now"
+        diff < 60 * 60 * 1000 -> "${diff / (60 * 1000)} min ago"
+        diff < 24 * 60 * 60 * 1000 -> "${diff / (60 * 60 * 1000)} hours ago"
+        diff < 7 * 24 * 60 * 60 * 1000 -> "${diff / (24 * 60 * 60 * 1000)} days ago"
+        else -> {
+            val date = java.util.Date(timestamp)
+            java.text.SimpleDateFormat("MMM dd, yyyy", java.util.Locale.getDefault()).format(date)
         }
     }
 }
