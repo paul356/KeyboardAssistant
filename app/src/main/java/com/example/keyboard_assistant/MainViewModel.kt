@@ -25,6 +25,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _keyboardState = MutableStateFlow(KeyboardState())
     val keyboardState = _keyboardState.asStateFlow()
 
+    // Store original layout data for comparison (baseline from keyboard)
+    private var originalLayoutData: String? = null
+    private var originalKeycodesData: String? = null
+    private var originalLayout: KeyboardLayout? = null
+    
+    // Track when we're expecting data refresh after successful sync (to reset baseline)
+    private var expectingPostSyncRefresh = false
+
     // Additional UI states that aren't part of the keyboard layout
     private val _currentLayer = MutableStateFlow(0)
     val currentLayer = _currentLayer.asStateFlow()
@@ -81,6 +89,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Update UI state
                 when (state) {
                     is BleConnectionState.Disconnected -> {
+                        // Reset post-sync refresh flag on disconnect
+                        expectingPostSyncRefresh = false
+                        
                         _keyboardState.value = KeyboardState(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.INIT
@@ -136,6 +147,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (state.layoutData != null && state.keycodesData != null) {
                             // We have both layout and keycode data, update keyboard layout
                             updateKeyboardLayout(state.layoutData, state.keycodesData)
+                            
+                            // Check if we have a pending saved layout to load
+                            pendingSavedLayoutToLoad?.let { layoutName ->
+                                pendingSavedLayoutToLoad = null
+                                Log.d(TAG, "Remote data downloaded, now loading pending saved layout: $layoutName")
+                                val savedLayout = _savedLayouts.value.find { it.name == layoutName }
+                                if (savedLayout != null) {
+                                    loadSavedLayoutInternal(savedLayout)
+                                }
+                            }
                         }
                     }
 
@@ -148,6 +169,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     is BleConnectionState.Error -> {
                         _isScanning.value = false
+                        
+                        // Reset post-sync refresh flag on error
+                        if (expectingPostSyncRefresh) {
+                            expectingPostSyncRefresh = false
+                            Log.d(TAG, "Reset post-sync refresh flag due to error: ${state.message}")
+                        }
+                        
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.ERROR
@@ -163,6 +191,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun updateKeyboardLayout(layoutData: String, keycodesData: String) {
         try {
+            // Check if this is a post-sync refresh (after successful upload)
+            val isPostSyncRefresh = expectingPostSyncRefresh
+            if (isPostSyncRefresh) {
+                expectingPostSyncRefresh = false
+                Log.d(TAG, "Processing post-sync data refresh - will reset baseline")
+            }
+            
+            // Store original data for comparison
+            originalLayoutData = layoutData
+            originalKeycodesData = keycodesData
+            
             // Parse keycode data first so it's available for layout parsing
             KeycodeParser.parseKeycodeData(keycodesData)
             _keycodesLoaded.value = KeycodeParser.isInitialized()
@@ -176,6 +215,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             // Update parsed keyboard layout
             if (layout != null) {
+                if (isPostSyncRefresh) {
+                    // Post-sync refresh: reset original layout to new baseline (changes have been synced)
+                    originalLayout = layout.copy(
+                        keys = layout.keys.map { key ->
+                            key.copy(isModified = false, modifiedLayers = emptySet())
+                        }
+                    )
+                    Log.d(TAG, "Reset original layout baseline after successful sync")
+                } else {
+                    // Regular download: store original layout for comparison
+                    originalLayout = layout.copy()
+                    Log.d(TAG, "Stored original layout for comparison")
+                }
+                
                 // Use the extracted physical layout name if available
                 if (layout.keyboardName != null) {
                     _selectedPhysicalLayout.value = layout.keyboardName
@@ -184,16 +237,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Log.d(TAG, "Using physical layout from JSON: ${layout.keyboardName}")
                 }
 
+                val modifiedKeysCount = calculateModifiedKeysCount(layout)
                 _keyboardState.value = _keyboardState.value.copy(
                     keyboardLayout = layout,
-                    modifiedKeysCount = layout.keys.count { it.isModified },
-                    syncStatus = SyncStatus.SYNCED,
-                    // Store original data for comparison
-                    originalLayoutData = layoutData,
-                    originalKeycodesData = keycodesData,
-                    originalKeyboardLayout = layout.copy(
-                        keys = layout.keys.map { it.copy(isModified = false, modifiedLayers = emptySet()) }
-                    )
+                    modifiedKeysCount = modifiedKeysCount,
+                    syncStatus = if (modifiedKeysCount > 0) SyncStatus.NOT_SYNCED else SyncStatus.SYNCED
                 )
 
                 // Update total layers if it's specified in the keycode data
@@ -207,6 +255,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: Exception) {
             _keyboardState.value = _keyboardState.value.copy(syncStatus = SyncStatus.ERROR)
         }
+    }
+
+    /**
+     * Calculate the modified keys count by comparing with original layout
+     */
+    private fun calculateModifiedKeysCount(currentLayout: KeyboardLayout): Int {
+        val originalKeys = originalLayout?.keys ?: return currentLayout.keys.count { it.isModified }
+        
+        var modifiedCount = 0
+        for (currentKey in currentLayout.keys) {
+            val originalKey = originalKeys.find { it.row == currentKey.row && it.column == currentKey.column }
+            if (originalKey != null) {
+                // Compare layer codes with original
+                for ((layer, code) in currentKey.layerCodes) {
+                    val originalCode = originalKey.layerCodes[layer]
+                    if (originalCode != null && originalCode != code) {
+                        modifiedCount++
+                        break // Only count each key once, regardless of how many layers are modified
+                    }
+                }
+            }
+        }
+        
+        Log.d(TAG, "Calculated modified keys count: $modifiedCount (comparing against original layout)")
+        return modifiedCount
     }
 
     fun setCurrentLayer(layer: Int) {
@@ -232,16 +305,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateKeyCode(key: KeyboardKey, layer: Int, code: String) {
-        // Get the current keyboard layout and original layout for comparison
+        // Get the current keyboard layout
         val layout = _keyboardState.value.keyboardLayout ?: return
-        val originalLayout = _keyboardState.value.originalKeyboardLayout
 
-        // Find the original key from the original layout for comparison
+        // Check if the code is actually different from the original (not just current)
         val originalKey = originalLayout?.keys?.find { it.row == key.row && it.column == key.column }
-        val originalKeyCode = originalKey?.layerCodes?.get(layer) ?: ""
-
-        // Check if the code is actually different from the original
-        val isCodeDifferentFromOriginal = originalKeyCode != code
+        val originalCode = originalKey?.layerCodes?.get(layer)
+        val isCodeDifferent = originalCode != null && originalCode != code
 
         // Create a new updated key
         val updatedLayerCodes = key.layerCodes.toMutableMap().apply {
@@ -255,20 +325,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             this[layer] = displayLabel
         }
 
-        // Track which layers are modified (compared to original)
-        val updatedModifiedLayers = if (isCodeDifferentFromOriginal) {
+        // Track which layer was modified
+        val updatedModifiedLayers = if (isCodeDifferent) {
             key.modifiedLayers + layer
         } else {
-            key.modifiedLayers - layer // Remove from modified layers if reverted to original
+            key.modifiedLayers
         }
-
-        // Check if any layers are still modified
-        val hasAnyModifications = updatedModifiedLayers.isNotEmpty()
 
         val updatedKey = key.copy(
             layerCodes = updatedLayerCodes,
             displayLabels = updatedDisplayLabels,
-            isModified = hasAnyModifications,
+            isModified = isCodeDifferent,
             modifiedLayers = updatedModifiedLayers
         )
 
@@ -282,20 +349,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Create updated keyboard layout
         val updatedLayout = layout.copy(keys = updatedKeys)
-        
-        // Calculate modified keys count by comparing each key with its original counterpart
-        val modifiedKeysCount = updatedKeys.count { key ->
-            val originalKey = originalLayout?.keys?.find { orig -> orig.row == key.row && orig.column == key.column }
-            if (originalKey == null) {
-                // If no original key found, consider it modified if it has any layer codes
-                key.layerCodes.isNotEmpty()
-            } else {
-                // Compare each layer with the original
-                key.layerCodes.any { (layerIndex, keyCode) ->
-                    originalKey.layerCodes[layerIndex] != keyCode
-                }
-            }
-        }
+        val modifiedKeysCount = calculateModifiedKeysCount(updatedLayout)
 
         // Update state
         _keyboardState.value = _keyboardState.value.copy(
@@ -424,6 +478,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val layoutJson = KeyboardLayoutParser.generateLayoutJson(layout)
                 Log.d(TAG, "Generated layout JSON: ${layoutJson.take(200)}...") // Log first 200 chars
                 Log.d(TAG, "Sending layout update to device...")
+                
+                // Mark that we're expecting a post-sync refresh
+                expectingPostSyncRefresh = true
+                
                 bleService.sendLayoutUpdate(layoutJson)
             }
             return
@@ -463,11 +521,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Merge the layouts (taking the higher version and our modified keys)
         val mergedLayout = KeyboardLayoutParser.mergeLayouts(currentLayout, newLayout)
 
-        // Update our layout
+        // Update our layout with proper modified keys calculation
         _keyboardState.value = _keyboardState.value.copy(
             keyboardLayout = mergedLayout,
             syncStatus = SyncStatus.ERROR,
-            modifiedKeysCount = mergedLayout.keys.count { it.isModified }
+            modifiedKeysCount = calculateModifiedKeysCount(mergedLayout)
         )
     }
 
@@ -695,18 +753,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun loadSavedLayout(name: String) {
         val savedLayout = _savedLayouts.value.find { it.name == name }
-        if (savedLayout != null) {
-            _keyboardState.value = _keyboardState.value.copy(
-                keyboardLayout = savedLayout.keyboardLayout,
-                syncStatus = SyncStatus.NOT_SYNCED
-            )
-            _totalLayers.value = savedLayout.keyboardLayout.totalLayers
-            _currentLayer.value = 0
-            
-            Log.d(TAG, "Loaded saved layout: $name")
-        } else {
+        if (savedLayout == null) {
             Log.w(TAG, "Saved layout not found: $name")
+            return
         }
+
+        // Check if we need to download remote data first
+        val currentState = _keyboardState.value.bleConnectionState
+        val hasRemoteData = currentState is BleConnectionState.Connected && 
+                           currentState.layoutData != null && 
+                           currentState.keycodesData != null
+
+        if (!hasRemoteData) {
+            // We need to download remote data first to establish baseline for comparison
+            Log.d(TAG, "Remote data not available, downloading before loading saved layout")
+            
+            // Store the layout name to load after download completes
+            pendingSavedLayoutToLoad = name
+            
+            // Check if we're connected
+            val targetDevice = _syncTargetDevice.value
+            if (targetDevice != null && currentState is BleConnectionState.Connected) {
+                // Connected but missing data, refresh it
+                bleService.refreshKeyboardData()
+            } else if (targetDevice != null) {
+                // Not connected, connect first
+                connectToDevice(targetDevice)
+            } else {
+                // No target device, show device selection
+                _showDeviceSelectionDialog.value = true
+                Log.w(TAG, "No target device set for downloading remote data")
+            }
+            return
+        }
+
+        // We have remote data, proceed with loading the saved layout
+        loadSavedLayoutInternal(savedLayout)
+    }
+    
+    // Track pending saved layout to load after remote data download
+    private var pendingSavedLayoutToLoad: String? = null
+    
+    /**
+     * Internal method to actually load a saved layout after ensuring remote data is available
+     */
+    private fun loadSavedLayoutInternal(savedLayout: SavedLayout) {
+        Log.d(TAG, "Loading saved layout: ${savedLayout.name}")
+        
+        // Set the saved layout as current
+        val modifiedKeysCount = calculateModifiedKeysCount(savedLayout.keyboardLayout)
+        _keyboardState.value = _keyboardState.value.copy(
+            keyboardLayout = savedLayout.keyboardLayout,
+            modifiedKeysCount = modifiedKeysCount,
+            isModified = modifiedKeysCount > 0,
+            syncStatus = if (modifiedKeysCount > 0) SyncStatus.NOT_SYNCED else SyncStatus.SYNCED
+        )
+        _totalLayers.value = savedLayout.keyboardLayout.totalLayers
+        _currentLayer.value = 0
+        
+        Log.d(TAG, "Loaded saved layout: ${savedLayout.name} with ${calculateModifiedKeysCount(savedLayout.keyboardLayout)} modified keys")
     }
     
     /**

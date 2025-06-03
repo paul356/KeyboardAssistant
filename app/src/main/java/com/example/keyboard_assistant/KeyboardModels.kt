@@ -656,12 +656,7 @@ data class KeyboardState(
     val keyboardLayout: KeyboardLayout? = null,
     val syncStatus: SyncStatus = SyncStatus.INIT,
     val isModified: Boolean = false,
-    val modifiedKeysCount: Int = 0,
-    // Store original layout data from remote keyboard for comparison
-    val originalLayoutData: String? = null,
-    val originalKeycodesData: String? = null,
-    // Store the original (unmodified) keyboard layout for comparison
-    val originalKeyboardLayout: KeyboardLayout? = null
+    val modifiedKeysCount: Int = 0
 )
 
 /**
