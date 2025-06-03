@@ -668,3 +668,11 @@ data class SavedLayout(
     val timestamp: Long,
     val keyboardLayout: KeyboardLayout
 )
+
+/**
+ * Data for disconnect instructions dialog
+ */
+data class DisconnectInstructionsData(
+    val deviceAddress: String,
+    val deviceName: String
+)

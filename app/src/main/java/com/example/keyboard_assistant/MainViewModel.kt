@@ -29,7 +29,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var originalLayoutData: String? = null
     private var originalKeycodesData: String? = null
     private var originalLayout: KeyboardLayout? = null
-    
+
     // Track when we're expecting data refresh after successful sync (to reset baseline)
     private var expectingPostSyncRefresh = false
 
@@ -74,12 +74,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showSaveLayoutDialog = MutableStateFlow(false)
     val showSaveLayoutDialog = _showSaveLayoutDialog.asStateFlow()
 
+    // New dialog state for disconnect instructions
+    private val _showDisconnectInstructionsDialog = MutableStateFlow(false)
+    val showDisconnectInstructionsDialog = _showDisconnectInstructionsDialog.asStateFlow()
+
+    private val _disconnectInstructionsData = MutableStateFlow<DisconnectInstructionsData?>(null)
+    val disconnectInstructionsData = _disconnectInstructionsData.asStateFlow()
+
     init {
         // Load saved sync target device
         _syncTargetDevice.value = prefs.getString("syncTargetDevice", null)
         _syncTargetDeviceName.value = prefs.getString("syncTargetDeviceName", null)
         _selectedPhysicalLayout.value = prefs.getString("selectedPhysicalLayout", null)
-        
+
         // Load saved layouts
         loadSavedLayouts()
 
@@ -91,7 +98,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is BleConnectionState.Disconnected -> {
                         // Reset post-sync refresh flag on disconnect
                         expectingPostSyncRefresh = false
-                        
+
                         _keyboardState.value = KeyboardState(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.INIT
@@ -147,7 +154,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (state.layoutData != null && state.keycodesData != null) {
                             // We have both layout and keycode data, update keyboard layout
                             updateKeyboardLayout(state.layoutData, state.keycodesData)
-                            
+
                             // Check if we have a pending saved layout to load
                             pendingSavedLayoutToLoad?.let { layoutName ->
                                 pendingSavedLayoutToLoad = null
@@ -169,13 +176,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     is BleConnectionState.Error -> {
                         _isScanning.value = false
-                        
+
                         // Reset post-sync refresh flag on error
                         if (expectingPostSyncRefresh) {
                             expectingPostSyncRefresh = false
                             Log.d(TAG, "Reset post-sync refresh flag due to error: ${state.message}")
                         }
-                        
+
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.ERROR
@@ -197,11 +204,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 expectingPostSyncRefresh = false
                 Log.d(TAG, "Processing post-sync data refresh - will reset baseline")
             }
-            
+
             // Store original data for comparison
             originalLayoutData = layoutData
             originalKeycodesData = keycodesData
-            
+
             // Parse keycode data first so it's available for layout parsing
             KeycodeParser.parseKeycodeData(keycodesData)
             _keycodesLoaded.value = KeycodeParser.isInitialized()
@@ -228,7 +235,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     originalLayout = layout.copy()
                     Log.d(TAG, "Stored original layout for comparison")
                 }
-                
+
                 // Use the extracted physical layout name if available
                 if (layout.keyboardName != null) {
                     _selectedPhysicalLayout.value = layout.keyboardName
@@ -262,7 +269,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun calculateModifiedKeysCount(currentLayout: KeyboardLayout): Int {
         val originalKeys = originalLayout?.keys ?: return currentLayout.keys.count { it.isModified }
-        
+
         var modifiedCount = 0
         for (currentKey in currentLayout.keys) {
             val originalKey = originalKeys.find { it.row == currentKey.row && it.column == currentKey.column }
@@ -277,7 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        
+
         Log.d(TAG, "Calculated modified keys count: $modifiedCount (comparing against original layout)")
         return modifiedCount
     }
@@ -478,10 +485,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val layoutJson = KeyboardLayoutParser.generateLayoutJson(layout)
                 Log.d(TAG, "Generated layout JSON: ${layoutJson.take(200)}...") // Log first 200 chars
                 Log.d(TAG, "Sending layout update to device...")
-                
+
                 // Mark that we're expecting a post-sync refresh
                 expectingPostSyncRefresh = true
-                
+
                 bleService.sendLayoutUpdate(layoutJson)
             }
             return
@@ -566,7 +573,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Saved Layout Management Functions
-    
+
     /**
      * Load saved layouts from SharedPreferences
      */
@@ -574,7 +581,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val savedLayoutsJson = prefs.getString("savedLayouts", "[]") ?: "[]"
             val layouts = mutableListOf<SavedLayout>()
-            
+
             val jsonArray = JSONArray(savedLayoutsJson)
             for (i in 0 until jsonArray.length()) {
                 val layoutJson = jsonArray.getJSONObject(i)
@@ -583,14 +590,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     layouts.add(savedLayout)
                 }
             }
-            
+
             _savedLayouts.value = layouts.sortedByDescending { it.timestamp }
         } catch (e: Exception) {
             Log.e(TAG, "Error loading saved layouts", e)
             _savedLayouts.value = emptyList()
         }
     }
-    
+
     /**
      * Parse a SavedLayout from JSON
      */
@@ -600,7 +607,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val keyboardName = if (json.has("keyboardName")) json.getString("keyboardName") else null
             val timestamp = json.getLong("timestamp")
             val layoutJson = json.getJSONObject("keyboardLayout")
-            
+
             // Parse the keyboard layout
             val keyboardLayout = parseKeyboardLayoutFromJson(layoutJson)
             if (keyboardLayout != null) {
@@ -613,7 +620,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
     }
-    
+
     /**
      * Parse a KeyboardLayout from JSON
      */
@@ -624,14 +631,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val totalLayers = json.getInt("totalLayers")
             val version = json.optInt("version", 1)
             val keyboardName = if (json.has("keyboardName")) json.getString("keyboardName") else null
-            
+
             // Parse layer names
             val layerNamesArray = json.getJSONArray("layerNames")
             val layerNames = mutableListOf<String>()
             for (i in 0 until layerNamesArray.length()) {
                 layerNames.add(layerNamesArray.getString(i))
             }
-            
+
             // Parse keys
             val keysArray = json.getJSONArray("keys")
             val keys = mutableListOf<KeyboardKey>()
@@ -642,7 +649,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     keys.add(key)
                 }
             }
-            
+
             KeyboardLayout(
                 rows = rows,
                 columns = columns,
@@ -657,7 +664,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
     }
-    
+
     /**
      * Parse a KeyboardKey from JSON
      */
@@ -668,7 +675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val width = json.optDouble("width", 1.0).toFloat()
             val height = json.optDouble("height", 1.0).toFloat()
             val isModified = json.optBoolean("isModified", false)
-            
+
             // Parse layer codes
             val layerCodesJson = json.getJSONObject("layerCodes")
             val layerCodes = mutableMapOf<Int, String>()
@@ -677,7 +684,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val key = layerCodesKeys.next()
                 layerCodes[key.toInt()] = layerCodesJson.getString(key)
             }
-            
+
             // Parse display labels if present
             val displayLabels = mutableMapOf<Int, String>()
             if (json.has("displayLabels")) {
@@ -688,7 +695,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     displayLabels[key.toInt()] = displayLabelsJson.getString(key)
                 }
             }
-            
+
             // Parse modified layers if present
             val modifiedLayers = mutableSetOf<Int>()
             if (json.has("modifiedLayers")) {
@@ -697,7 +704,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     modifiedLayers.add(modifiedLayersArray.getInt(i))
                 }
             }
-            
+
             KeyboardKey(
                 row = row,
                 column = column,
@@ -713,7 +720,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
     }
-    
+
     /**
      * Save the current keyboard layout with a given name
      */
@@ -723,31 +730,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.w(TAG, "Cannot save empty layout")
             return
         }
-        
+
         val savedLayout = SavedLayout(
             name = name,
             keyboardName = currentLayout.keyboardName,
             timestamp = System.currentTimeMillis(),
             keyboardLayout = currentLayout
         )
-        
+
         val currentLayouts = _savedLayouts.value.toMutableList()
-        
+
         // Remove existing layout with same name if it exists
         currentLayouts.removeAll { it.name == name }
-        
+
         // Add new layout
         currentLayouts.add(savedLayout)
-        
+
         // Sort by timestamp (newest first)
         val sortedLayouts = currentLayouts.sortedByDescending { it.timestamp }
-        
+
         _savedLayouts.value = sortedLayouts
         saveSavedLayoutsToPrefs()
-        
+
         Log.d(TAG, "Saved layout: $name")
     }
-    
+
     /**
      * Load a saved layout by name
      */
@@ -760,17 +767,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Check if we need to download remote data first
         val currentState = _keyboardState.value.bleConnectionState
-        val hasRemoteData = currentState is BleConnectionState.Connected && 
-                           currentState.layoutData != null && 
+        val hasRemoteData = currentState is BleConnectionState.Connected &&
+                           currentState.layoutData != null &&
                            currentState.keycodesData != null
 
         if (!hasRemoteData) {
             // We need to download remote data first to establish baseline for comparison
             Log.d(TAG, "Remote data not available, downloading before loading saved layout")
-            
+
             // Store the layout name to load after download completes
             pendingSavedLayoutToLoad = name
-            
+
             // Check if we're connected
             val targetDevice = _syncTargetDevice.value
             if (targetDevice != null && currentState is BleConnectionState.Connected) {
@@ -790,16 +797,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // We have remote data, proceed with loading the saved layout
         loadSavedLayoutInternal(savedLayout)
     }
-    
+
     // Track pending saved layout to load after remote data download
     private var pendingSavedLayoutToLoad: String? = null
-    
+
     /**
      * Internal method to actually load a saved layout after ensuring remote data is available
      */
     private fun loadSavedLayoutInternal(savedLayout: SavedLayout) {
         Log.d(TAG, "Loading saved layout: ${savedLayout.name}")
-        
+
         // Set the saved layout as current
         val modifiedKeysCount = calculateModifiedKeysCount(savedLayout.keyboardLayout)
         _keyboardState.value = _keyboardState.value.copy(
@@ -810,10 +817,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         _totalLayers.value = savedLayout.keyboardLayout.totalLayers
         _currentLayer.value = 0
-        
+
         Log.d(TAG, "Loaded saved layout: ${savedLayout.name} with ${calculateModifiedKeysCount(savedLayout.keyboardLayout)} modified keys")
     }
-    
+
     /**
      * Delete a saved layout by name
      */
@@ -822,10 +829,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentLayouts.removeAll { it.name == name }
         _savedLayouts.value = currentLayouts
         saveSavedLayoutsToPrefs()
-        
+
         Log.d(TAG, "Deleted saved layout: $name")
     }
-    
+
     /**
      * Save the current saved layouts to SharedPreferences
      */
@@ -838,13 +845,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     jsonArray.put(layoutJson)
                 }
             }
-            
+
             prefs.edit().putString("savedLayouts", jsonArray.toString()).apply()
         } catch (e: Exception) {
             Log.e(TAG, "Error saving layouts to preferences", e)
         }
     }
-    
+
     /**
      * Convert a SavedLayout to JSON
      */
@@ -856,7 +863,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 json.put("keyboardName", savedLayout.keyboardName)
             }
             json.put("timestamp", savedLayout.timestamp)
-            
+
             val layoutJson = keyboardLayoutToJson(savedLayout.keyboardLayout)
             if (layoutJson != null) {
                 json.put("keyboardLayout", layoutJson)
@@ -869,7 +876,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
     }
-    
+
     /**
      * Convert a KeyboardLayout to JSON
      */
@@ -883,12 +890,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (layout.keyboardName != null) {
                 json.put("keyboardName", layout.keyboardName)
             }
-            
+
             // Layer names
             val layerNamesArray = JSONArray()
             layout.layerNames.forEach { layerNamesArray.put(it) }
             json.put("layerNames", layerNamesArray)
-            
+
             // Keys
             val keysArray = JSONArray()
             layout.keys.forEach { key ->
@@ -898,14 +905,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             json.put("keys", keysArray)
-            
+
             json
         } catch (e: Exception) {
             Log.e(TAG, "Error converting keyboard layout to JSON", e)
             null
         }
     }
-    
+
     /**
      * Convert a KeyboardKey to JSON
      */
@@ -917,14 +924,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             json.put("width", key.width)
             json.put("height", key.height)
             json.put("isModified", key.isModified)
-            
+
             // Layer codes
             val layerCodesJson = JSONObject()
             key.layerCodes.forEach { (layer, code) ->
                 layerCodesJson.put(layer.toString(), code)
             }
             json.put("layerCodes", layerCodesJson)
-            
+
             // Display labels
             if (key.displayLabels.isNotEmpty()) {
                 val displayLabelsJson = JSONObject()
@@ -933,35 +940,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 json.put("displayLabels", displayLabelsJson)
             }
-            
+
             // Modified layers
             if (key.modifiedLayers.isNotEmpty()) {
                 val modifiedLayersArray = JSONArray()
                 key.modifiedLayers.forEach { modifiedLayersArray.put(it) }
                 json.put("modifiedLayers", modifiedLayersArray)
             }
-            
+
             json
         } catch (e: Exception) {
             Log.e(TAG, "Error converting keyboard key to JSON", e)
             null
         }
     }
-    
+
     // Dialog management functions
     fun showSavedLayoutsDialog() {
         _showSavedLayoutsDialog.value = true
     }
-    
+
     fun hideSavedLayoutsDialog() {
         _showSavedLayoutsDialog.value = false
     }
-    
+
     fun showSaveLayoutDialog() {
         _showSaveLayoutDialog.value = true
     }
-    
+
     fun hideSaveLayoutDialog() {
         _showSaveLayoutDialog.value = false
+    }
+
+    /**
+     * Show the disconnect instructions dialog
+     */
+    fun showDisconnectInstructionsDialog(deviceAddress: String, deviceName: String) {
+        _disconnectInstructionsData.value = DisconnectInstructionsData(deviceAddress, deviceName)
+        _showDisconnectInstructionsDialog.value = true
+    }
+
+    /**
+     * Hide the disconnect instructions dialog
+     */
+    fun hideDisconnectInstructionsDialog() {
+        _showDisconnectInstructionsDialog.value = false
+        _disconnectInstructionsData.value = null
+    }
+
+    /**
+     * Open Bluetooth settings from disconnect instructions dialog
+     */
+    fun openBluetoothSettingsFromDialog() {
+        try {
+            val intent = android.content.Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
+            intent.flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+            getApplication<Application>().startActivity(intent)
+            Log.d(TAG, "Opened Bluetooth settings from disconnect instructions dialog")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open Bluetooth settings from dialog: ${e.message}", e)
+        }
+        hideDisconnectInstructionsDialog()
     }
 }

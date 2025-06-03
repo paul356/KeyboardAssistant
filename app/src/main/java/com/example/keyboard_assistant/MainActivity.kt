@@ -48,7 +48,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val TAG = "MainActivity"
     private val viewModel: MainViewModel by viewModels()
-    
+
     // Initialize keyboard dimensions
     init {
         KeyboardDimensionsInitializer.initialize()
@@ -99,6 +99,9 @@ class MainActivity : ComponentActivity() {
         val bondFilter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         registerReceiver(bondStateReceiver, bondFilter)
 
+        // Handle special intents from BleService
+        handleBleServiceIntent(intent)
+
         setContent {
             KeyboardAssistantTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
@@ -146,11 +149,23 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    // Disconnect Instructions Dialog
+                    if (viewModel.showDisconnectInstructionsDialog.collectAsState().value) {
+                        val disconnectData = viewModel.disconnectInstructionsData.collectAsState().value
+                        if (disconnectData != null) {
+                            DisconnectInstructionsDialog(
+                                deviceName = disconnectData.deviceName,
+                                onOkClick = { viewModel.openBluetoothSettingsFromDialog() },
+                                onDismiss = { viewModel.hideDisconnectInstructionsDialog() }
+                            )
+                        }
+                    }
+
                     // Saved Layouts Dialog
                     if (viewModel.showSavedLayoutsDialog.collectAsState().value) {
                         SavedLayoutsDialog(
                             savedLayouts = viewModel.savedLayouts.collectAsState().value,
-                            onLoadLayout = { layoutName -> 
+                            onLoadLayout = { layoutName ->
                                 viewModel.loadSavedLayout(layoutName)
                                 viewModel.hideSavedLayoutsDialog()
                             },
@@ -163,7 +178,7 @@ class MainActivity : ComponentActivity() {
                     // Save Layout Dialog
                     if (viewModel.showSaveLayoutDialog.collectAsState().value) {
                         SaveLayoutDialog(
-                            onSaveLayout = { layoutName -> 
+                            onSaveLayout = { layoutName ->
                                 viewModel.saveCurrentLayout(layoutName)
                                 viewModel.hideSaveLayoutDialog()
                                 viewModel.hideSavedLayoutsDialog()
@@ -187,6 +202,26 @@ class MainActivity : ComponentActivity() {
 
         // Make sure to disconnect when the activity is destroyed
         viewModel.disconnect()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            handleBleServiceIntent(intent)
+        }
+    }
+
+    /**
+     * Handle special intents from BleService
+     */
+    private fun handleBleServiceIntent(intent: Intent) {
+        when (intent.action) {
+            "com.example.keyboard_assistant.SHOW_DISCONNECT_INSTRUCTIONS" -> {
+                val deviceAddress = intent.getStringExtra("deviceAddress") ?: "Unknown"
+                val deviceName = intent.getStringExtra("deviceName") ?: "Unknown Device"
+                viewModel.showDisconnectInstructionsDialog(deviceAddress, deviceName)
+            }
+        }
     }
 
     private fun requestBlePermissions() {
@@ -294,7 +329,7 @@ fun SimplifiedMainScreen(
                     .weight(1f)
                     .height(60.dp)
             )
-            
+
             // Saved Layouts button
             SavedLayoutsButton(
                 onClick = { viewModel.showSavedLayoutsDialog() },
@@ -584,7 +619,7 @@ fun SavedLayoutsDialog(
                         text = "Saved Layouts",
                         style = MaterialTheme.typography.headlineSmall
                     )
-                    
+
                     Button(
                         onClick = onSaveNewLayout,
                         modifier = Modifier.size(40.dp),
@@ -597,9 +632,9 @@ fun SavedLayoutsDialog(
                         )
                     }
                 }
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 if (savedLayouts.isEmpty()) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -631,9 +666,9 @@ fun SavedLayoutsDialog(
                         }
                     }
                 }
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 Button(
                     onClick = onDismiss,
                     modifier = Modifier.align(Alignment.End)
@@ -680,7 +715,7 @@ fun SavedLayoutItem(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        
+
         IconButton(
             onClick = onDelete,
             modifier = Modifier.size(40.dp)
@@ -702,7 +737,7 @@ fun SaveLayoutDialog(
 ) {
     var layoutName by remember { mutableStateOf("") }
     var showError by remember { mutableStateOf(false) }
-    
+
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             shape = MaterialTheme.shapes.medium,
@@ -718,10 +753,10 @@ fun SaveLayoutDialog(
                     style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.padding(bottom = 16.dp)
                 )
-                
+
                 OutlinedTextField(
                     value = layoutName,
-                    onValueChange = { 
+                    onValueChange = {
                         layoutName = it
                         showError = false
                     },
@@ -733,9 +768,9 @@ fun SaveLayoutDialog(
                     } else null,
                     modifier = Modifier.fillMaxWidth()
                 )
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
@@ -743,9 +778,9 @@ fun SaveLayoutDialog(
                     TextButton(onClick = onDismiss) {
                         Text("Cancel")
                     }
-                    
+
                     Spacer(modifier = Modifier.width(8.dp))
-                    
+
                     Button(
                         onClick = {
                             if (layoutName.trim().isNotEmpty()) {
@@ -763,13 +798,60 @@ fun SaveLayoutDialog(
     }
 }
 
+@Composable
+fun DisconnectInstructionsDialog(
+    deviceName: String,
+    onOkClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .width(320.dp)
+            ) {
+                Text(
+                    text = "Disconnect Required",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.padding(bottom = 16.dp)
+                )
+
+                Text(
+                    text = "The device \"$deviceName\" is already connected at the system level. Please disconnect it manually in Bluetooth settings before connecting through this app.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(bottom = 16.dp)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    Button(onClick = onOkClick) {
+                        Text("Open Bluetooth Settings")
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
  * Format a timestamp to a readable string
  */
 private fun formatTimestamp(timestamp: Long): String {
     val now = System.currentTimeMillis()
     val diff = now - timestamp
-    
+
     return when {
         diff < 60 * 1000 -> "Just now"
         diff < 60 * 60 * 1000 -> "${diff / (60 * 1000)} min ago"

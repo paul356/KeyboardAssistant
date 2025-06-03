@@ -8,6 +8,7 @@ import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -160,6 +161,135 @@ class BleService(private val context: Context) {
         val finalDeviceName = deviceName ?: deviceInfo?.name ?: "Unknown Device"
         val device = deviceInfo?.device ?: bluetoothAdapter.getRemoteDevice(deviceAddress)
 
+        // Check if device is already connected at system level before attempting app-level connection
+        if (isDeviceConnectedAtSystemLevel(deviceAddress)) {
+            Log.w(TAG, "Device $deviceAddress is already connected at system level, attempting BLE disconnect first")
+
+            if (disconnectDeviceAtBleLevel(deviceAddress)) {
+                Log.d(TAG, "Successfully initiated BLE-level disconnection, waiting before reconnection...")
+
+                // Wait for BLE disconnection to complete before attempting app-level connection
+                handler.postDelayed({
+                    Log.d(TAG, "Retrying connection after BLE-level disconnection")
+                    initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
+                }, 2000) // Wait 2 seconds for disconnection to complete
+            } else {
+                Log.w(TAG, "BLE-level disconnect not available, showing disconnect instructions")
+                _connectionState.value = BleConnectionState.Error("Device is already connected.")
+
+                // Send intent to show disconnect instructions in the UI
+                sendDisconnectInstructionsIntent(deviceAddress, finalDeviceName)
+            }
+            return
+        } else {
+            Log.d(TAG, "Device not connected at system level, proceeding with app-level connection")
+            initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
+        }
+    }
+
+    /**
+     * Check if a device is connected at the system level using BluetoothProfile
+     */
+    @SuppressLint("MissingPermission")
+    private fun isDeviceConnectedAtSystemLevel(deviceAddress: String): Boolean {
+        if (!hasRequiredPermissions()) {
+            Log.w(TAG, "Cannot check system-level connection: Missing permissions")
+            return false
+        }
+
+        try {
+            val device = bluetoothAdapter.getRemoteDevice(deviceAddress)
+
+            // Check if device is connected via any Bluetooth profile
+            var isConnected = false
+
+            // Use getConnectedDevices directly from the public API
+            // Check common Bluetooth profiles that keyboards might use
+            val profilesToCheck = listOf(
+                BluetoothProfile.GATT,
+                BluetoothProfile.GATT_SERVER,
+                BluetoothProfile.HID_DEVICE
+            )
+
+            for (profile in profilesToCheck) {
+                try {
+                    val connectedDevices = bluetoothManager.getConnectedDevices(profile)
+
+                    if (connectedDevices.any { it.address == deviceAddress }) {
+                        Log.d(TAG, "Device $deviceAddress found connected via profile $profile")
+                        isConnected = true
+                        break
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "Could not check profile $profile: ${e.message}")
+                }
+            }
+
+            Log.d(TAG, "System-level connection check for $deviceAddress: $isConnected")
+            return isConnected
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking system-level connection: ${e.message}", e)
+            return false
+        }
+    }
+
+    /**
+     * Attempt to disconnect a device at the BLE system level
+     */
+    @SuppressLint("MissingPermission")
+    private fun disconnectDeviceAtBleLevel(deviceAddress: String): Boolean {
+        if (!hasRequiredPermissions()) {
+            Log.w(TAG, "Cannot disconnect at BLE level: Missing permissions")
+            return false
+        }
+
+        try {
+            val device = bluetoothAdapter.getRemoteDevice(deviceAddress)
+
+            // Try to disconnect via BluetoothDevice.disconnect() method if available
+            // This approach attempts to use reflection to access system-level disconnect methods
+            try {
+                val disconnectMethod = device.javaClass.getMethod("disconnect")
+                val result = disconnectMethod.invoke(device) as Boolean
+                Log.d(TAG, "BLE-level disconnect attempt result: $result")
+                return result
+            } catch (e: NoSuchMethodException) {
+                Log.d(TAG, "Direct BLE disconnect method not available")
+                return false
+            } catch (e: Exception) {
+                Log.w(TAG, "BLE disconnect method failed: ${e.message}")
+                return false
+            }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error attempting BLE-level disconnection: ${e.message}", e)
+            return false
+        }
+    }
+
+    /**
+     * Send intent to MainActivity to show disconnect instructions dialog
+     */
+    private fun sendDisconnectInstructionsIntent(deviceAddress: String, deviceName: String) {
+        try {
+            val intent = Intent("com.example.keyboard_assistant.SHOW_DISCONNECT_INSTRUCTIONS")
+            intent.putExtra("deviceAddress", deviceAddress)
+            intent.putExtra("deviceName", deviceName)
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            intent.setPackage(context.packageName)
+            context.startActivity(intent)
+            Log.d(TAG, "Sent disconnect instructions intent for device: $deviceName")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to send disconnect instructions intent: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Initiate the actual app-level GATT connection
+     */
+    @SuppressLint("MissingPermission")
+    private fun initiateAppLevelConnection(device: BluetoothDevice?, deviceAddress: String, finalDeviceName: String) {
         // Update state to connecting with device name
         _connectionState.value = BleConnectionState.Connecting(deviceAddress, finalDeviceName)
 
