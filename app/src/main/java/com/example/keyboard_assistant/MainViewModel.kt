@@ -33,6 +33,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Track when we're expecting data refresh after successful sync (to reset baseline)
     private var expectingPostSyncRefresh = false
 
+    // Persisted flag to track sync attempts in progress
+    private var isSyncAttemptInProgress: Boolean = false
+
     // Additional UI states that aren't part of the keyboard layout
     private val _currentLayer = MutableStateFlow(0)
     val currentLayer = _currentLayer.asStateFlow()
@@ -87,6 +90,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _syncTargetDeviceName.value = prefs.getString("syncTargetDeviceName", null)
         _selectedPhysicalLayout.value = prefs.getString("selectedPhysicalLayout", null)
 
+        // Restore sync attempt flag
+        isSyncAttemptInProgress = prefs.getBoolean("isSyncAttemptInProgress", false)
+        Log.d(TAG, "Restored sync attempt in progress flag: $isSyncAttemptInProgress")
+
         // Load saved layouts
         loadSavedLayouts()
 
@@ -115,6 +122,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     is BleConnectionState.Connecting -> {
                         _isScanning.value = false
+
+                        // Save sync attempt flag when entering Connecting state
+                        isSyncAttemptInProgress = true
+                        prefs.edit().putBoolean("isSyncAttemptInProgress", true).apply()
+                        Log.d(TAG, "Saved sync attempt in progress flag")
+
                         _keyboardState.value = _keyboardState.value.copy(
                             bleConnectionState = state,
                             syncStatus = SyncStatus.SYNCING
@@ -144,6 +157,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     is BleConnectionState.Connected -> {
                         _isScanning.value = false
+
+                        // Clear sync attempt flag when successfully connected
+                        isSyncAttemptInProgress = false
+                        prefs.edit().putBoolean("isSyncAttemptInProgress", false).apply()
+                        Log.d(TAG, "Cleared sync attempt in progress flag - successfully connected")
 
                         // Update keyboard state with connected status FIRST
                         _keyboardState.value = _keyboardState.value.copy(
@@ -176,6 +194,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     is BleConnectionState.Error -> {
                         _isScanning.value = false
+
+                        // Clear sync attempt flag when connection fails
+                        isSyncAttemptInProgress = false
+                        prefs.edit().putBoolean("isSyncAttemptInProgress", false).apply()
+                        Log.d(TAG, "Cleared sync attempt in progress flag - connection error: ${state.message}")
 
                         // Reset post-sync refresh flag on error
                         if (expectingPostSyncRefresh) {
@@ -502,6 +525,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // If we reach here, we have a layout and no modifications - we're already synced
         _keyboardState.value = currentState.copy(syncStatus = SyncStatus.SYNCED)
+    }
+
+    /**
+     * Check if a sync attempt is currently in progress (persisted across activity recreation)
+     */
+    fun isSyncAttemptInProgress(): Boolean {
+        return isSyncAttemptInProgress
     }
 
     /**

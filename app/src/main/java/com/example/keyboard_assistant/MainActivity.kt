@@ -102,6 +102,12 @@ class MainActivity : ComponentActivity() {
         // Handle special intents from BleService
         handleBleServiceIntent(intent)
 
+        // Check for interrupted sync operations and resume if needed
+        if (viewModel.isSyncAttemptInProgress()) {
+            Log.d(TAG, "Detected interrupted sync attempt, resuming sync operation...")
+            viewModel.syncKeyboard()
+        }
+
         setContent {
             KeyboardAssistantTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
@@ -195,7 +201,9 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         // Unregister receiver to prevent leaks
         try {
-            unregisterReceiver(bondStateReceiver)
+            bondStateReceiver?.let { receiver ->
+                unregisterReceiver(receiver)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error unregistering receiver: ${e.message}")
         }

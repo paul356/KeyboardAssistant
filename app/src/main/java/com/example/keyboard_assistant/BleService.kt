@@ -62,7 +62,6 @@ class BleService(private val context: Context) {
 
     // Security and connection flags
     private var isBonding = false
-    private var pendingRead: BluetoothGattCharacteristic? = null
     private var readRetryCount = 0
 
     // Constants - Optimized for faster response
@@ -161,29 +160,93 @@ class BleService(private val context: Context) {
         val finalDeviceName = deviceName ?: deviceInfo?.name ?: "Unknown Device"
         val device = deviceInfo?.device ?: bluetoothAdapter.getRemoteDevice(deviceAddress)
 
-        // Check if device is already connected at system level before attempting app-level connection
-        if (isDeviceConnectedAtSystemLevel(deviceAddress)) {
-            Log.w(TAG, "Device $deviceAddress is already connected at system level, attempting BLE disconnect first")
+        // First check the bonding state before proceeding with connection
+        when (device.bondState) {
+            BluetoothDevice.BOND_NONE -> {
+                // Not bonded yet, initiate bonding first
+                Log.d(TAG, "Device not bonded, attempting to create bond before connecting...")
+                _connectionState.value = BleConnectionState.Connecting(deviceAddress, finalDeviceName)
 
-            if (disconnectDeviceAtBleLevel(deviceAddress)) {
-                Log.d(TAG, "Successfully initiated BLE-level disconnection, waiting before reconnection...")
+                isBonding = true
+                val bondResult = device.createBond()
 
-                // Wait for BLE disconnection to complete before attempting app-level connection
-                handler.postDelayed({
-                    Log.d(TAG, "Retrying connection after BLE-level disconnection")
-                    initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
-                }, 2000) // Wait 2 seconds for disconnection to complete
-            } else {
-                Log.w(TAG, "BLE-level disconnect not available, showing disconnect instructions")
-                _connectionState.value = BleConnectionState.Error("Device is already connected.")
+                if (bondResult) {
+                    Log.d(TAG, "Bond creation initiated successfully")
 
-                // Send intent to show disconnect instructions in the UI
-                sendDisconnectInstructionsIntent(deviceAddress, finalDeviceName)
+                    // Set a timeout for bonding - if bonding doesn't complete in time, we'll consider it failed
+                    handler.postDelayed({
+                        if (isBonding) {
+                            Log.w(TAG, "Bonding timeout after ${BOND_TIMEOUT_MS}ms")
+                            isBonding = false
+                            _connectionState.value = BleConnectionState.Error("Pairing timeout. Please try again.")
+                        }
+                    }, BOND_TIMEOUT_MS)
+
+                    // Do not initiate connection here - wait for the bond state change receiver
+                    // The connection will be initiated in handleBondStateChanged when bonding is successful
+                } else {
+                    Log.e(TAG, "Failed to initiate bonding process")
+                    _connectionState.value = BleConnectionState.Error("Failed to initiate pairing")
+                    isBonding = false
+                }
+
+                // Return early as we're waiting for bonding to complete
+                return
             }
-            return
-        } else {
-            Log.d(TAG, "Device not connected at system level, proceeding with app-level connection")
-            initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
+
+            BluetoothDevice.BOND_BONDING -> {
+                // Already in the process of bonding, wait for it to complete
+                Log.d(TAG, "Device is currently in the process of bonding, waiting...")
+                _connectionState.value = BleConnectionState.Connecting(deviceAddress, finalDeviceName)
+                isBonding = true
+
+                // Set a timeout for bonding
+                handler.postDelayed({
+                    if (isBonding) {
+                        Log.w(TAG, "Bonding timeout after ${BOND_TIMEOUT_MS}ms")
+                        isBonding = false
+                        _connectionState.value = BleConnectionState.Error("Pairing in progress timeout. Please try again.")
+                    }
+                }, BOND_TIMEOUT_MS)
+
+                // Return early as we're waiting for bonding to complete
+                return
+            }
+
+            BluetoothDevice.BOND_BONDED -> {
+                // Already bonded, proceed with connection checks
+                Log.d(TAG, "Device already bonded, proceeding with connection checks")
+
+                // Check if device is already connected at system level before attempting app-level connection
+                if (isDeviceConnectedAtSystemLevel(deviceAddress)) {
+                    Log.w(TAG, "Device $deviceAddress is already connected at system level, attempting BLE disconnect first")
+
+                    if (tryDisconnectBleDevice(deviceAddress)) {
+                        Log.d(TAG, "Successfully initiated BLE-level disconnection, waiting before reconnection...")
+
+                        // Wait for BLE disconnection to complete before attempting app-level connection
+                        handler.postDelayed({
+                            Log.d(TAG, "Retrying connection after BLE-level disconnection")
+                            initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
+                        }, 2000) // Wait 2 seconds for disconnection to complete
+                    } else {
+                        Log.w(TAG, "BLE-level disconnect not available, showing disconnect instructions")
+                        _connectionState.value = BleConnectionState.Error("Device is already connected.")
+
+                        // Send intent to show disconnect instructions in the UI
+                        sendDisconnectInstructionsIntent(deviceAddress, finalDeviceName)
+                    }
+                } else {
+                    Log.d(TAG, "Device not connected at system level, proceeding with app-level connection")
+                    initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
+                }
+            }
+
+            else -> {
+                // Unknown bond state
+                Log.e(TAG, "Unknown bond state: ${device.bondState} for device $deviceAddress")
+                _connectionState.value = BleConnectionState.Error("Unknown bond state")
+            }
         }
     }
 
@@ -235,10 +298,10 @@ class BleService(private val context: Context) {
     }
 
     /**
-     * Attempt to disconnect a device at the BLE system level
+     * Attempt to disconnect a device connected by the system as HID input
      */
     @SuppressLint("MissingPermission")
-    private fun disconnectDeviceAtBleLevel(deviceAddress: String): Boolean {
+    private fun tryDisconnectBleDevice(deviceAddress: String): Boolean {
         if (!hasRequiredPermissions()) {
             Log.w(TAG, "Cannot disconnect at BLE level: Missing permissions")
             return false
@@ -247,23 +310,26 @@ class BleService(private val context: Context) {
         try {
             val device = bluetoothAdapter.getRemoteDevice(deviceAddress)
 
-            // Try to disconnect via BluetoothDevice.disconnect() method if available
-            // This approach attempts to use reflection to access system-level disconnect methods
+            // Try reflection-based disconnect() method ( Not working :-( )
+            Log.d(TAG, "Attempting reflection-based disconnect method")
             try {
                 val disconnectMethod = device.javaClass.getMethod("disconnect")
                 val result = disconnectMethod.invoke(device) as Boolean
-                Log.d(TAG, "BLE-level disconnect attempt result: $result")
-                return result
+                Log.d(TAG, "Reflection disconnect method result: $result")
+                if (result) {
+                    return true
+                }
             } catch (e: NoSuchMethodException) {
-                Log.d(TAG, "Direct BLE disconnect method not available")
-                return false
+                Log.d(TAG, "Reflection disconnect method not available")
             } catch (e: Exception) {
-                Log.w(TAG, "BLE disconnect method failed: ${e.message}")
-                return false
+                Log.w(TAG, "Reflection disconnect method failed: ${e.message}")
             }
 
+            Log.d(TAG, "All HID disconnect methods failed or unavailable")
+            return false
+
         } catch (e: Exception) {
-            Log.e(TAG, "Error attempting BLE-level disconnection: ${e.message}", e)
+            Log.e(TAG, "Error attempting HID-level disconnection: ${e.message}", e)
             return false
         }
     }
@@ -315,28 +381,9 @@ class BleService(private val context: Context) {
                     }
                 }, 5000) // 5 second timeout (reduced from 10 seconds)
 
-                // Try to create a bond immediately if not already bonded
-                if (device.bondState != BluetoothDevice.BOND_BONDED) {
-                    Log.d(TAG, "Device not bonded, attempting to create bond...")
-                    val bondResult = device.createBond()
+                // No need to check for bonding here, as we've already done that in connectToDevice
+                Log.d(TAG, "Device ${device.address} is already bonded, proceeding with connection")
 
-                    if (bondResult) {
-                        Log.d(TAG, "Bond creation initiated successfully")
-                        isBonding = true
-
-                        // Set a timeout for bonding
-                        handler.postDelayed({
-                            if (isBonding) {
-                                Log.w(TAG, "Bonding timeout after ${BOND_TIMEOUT_MS}ms")
-                                isBonding = false
-                            }
-                        }, BOND_TIMEOUT_MS)
-                    } else {
-                        Log.w(TAG, "Failed to initiate bonding process")
-                    }
-                } else {
-                    Log.d(TAG, "Device already bonded")
-                }
             } catch (e: Exception) {
                 Log.e(TAG, "connectToDevice failed with exception: ${e.message}", e)
                 _connectionState.value = BleConnectionState.Error("Connection error: ${e.message}")
@@ -354,10 +401,10 @@ class BleService(private val context: Context) {
         bluetoothGatt?.disconnect()
         bluetoothGatt?.close()
         bluetoothGatt = null
-        // Clear cached data when disconnecting
-        Log.d(TAG, "Clearing cached data during disconnect")
-        cachedLayoutData = null
-        cachedKeycodesData = null
+
+        // Clear all operation state variables
+        clearAllOperationState()
+
         _connectionState.value = BleConnectionState.Disconnected
     }
 
@@ -438,7 +485,6 @@ class BleService(private val context: Context) {
                     Log.d(TAG, "Device disconnected: $deviceAddress")
                     _connectionState.value = BleConnectionState.Disconnected
                     isBonding = false
-                    pendingRead = null
 
                     // Clean up resources
                     gatt.close()
@@ -492,14 +538,15 @@ class BleService(private val context: Context) {
                     } else {
                         // Otherwise start normal characteristic read
                         startNextRead()
-                    }                    } else {
-                        Log.e(TAG, "Target service not found. Available services:")
-                        _connectionState.value = BleConnectionState.Error("Target service not found")
                     }
                 } else {
-                    Log.e(TAG, "Service discovery failed: status=$status")
-                    _connectionState.value = BleConnectionState.Error("Service discovery failed: $status")
+                    Log.e(TAG, "Target service not found. Available services:")
+                    _connectionState.value = BleConnectionState.Error("Target service not found")
                 }
+            } else {
+                Log.e(TAG, "Service discovery failed: status=$status")
+                _connectionState.value = BleConnectionState.Error("Service discovery failed: $status")
+            }
         }
 
         // Single implementation of onCharacteristicRead callback
@@ -561,13 +608,11 @@ class BleService(private val context: Context) {
                        status == 0x86 /* Bonding required */) {
 
                 Log.w(TAG, "Characteristic read requires authentication/encryption/bonding. Status: $status")
-                pendingRead = characteristic
+                Log.e(TAG, "Device is not properly bonded. Cannot read characteristic ${characteristic.uuid}")
 
-                if (gatt.device.bondState != BluetoothDevice.BOND_BONDED) {
-                    Log.d(TAG, "Attempting to create bond for authentication")
-                    gatt.device.createBond()
-                    isBonding = true
-                }
+                // Skip this read attempt instead of trying to bond during read
+                currentReading = null
+                startNextRead()
             } else {
                 Log.e(TAG, "Characteristic read failed. UUID: ${characteristic.uuid}, status: $status")
                 // Retry logic for failed reads
@@ -697,12 +742,14 @@ class BleService(private val context: Context) {
         }
 
         if (!hasRequiredPermissions()) {
+            Log.e(TAG, "startNextRead failed: Missing required permissions")
             _connectionState.value = BleConnectionState.Error("Missing permissions for read")
             return
         }
 
         val gatt = bluetoothGatt
         if (gatt == null) {
+            Log.e(TAG, "startNextRead failed: BluetoothGatt is null")
             _connectionState.value = BleConnectionState.Error("Connection lost")
             return
         }
@@ -799,19 +846,28 @@ class BleService(private val context: Context) {
         }
 
         if (offsetUuid == null) {
-            tryDirectRead(gatt, characteristic)
+            // For layout/keycode characteristics, skip to next characteristic instead of direct read fallback
+            Log.w(TAG, "No offset UUID found for layout/keycode characteristic: ${characteristic.uuid}")
+            currentReading = null
+            startNextRead()
             return
         }
 
         val service = gatt.getService(serviceUuid)
         if (service == null) {
-            tryDirectRead(gatt, characteristic)
+            // For layout/keycode characteristics, skip to next characteristic instead of direct read fallback
+            Log.w(TAG, "Service not found for layout/keycode characteristic: ${characteristic.uuid}")
+            currentReading = null
+            startNextRead()
             return
         }
 
         val offsetChar = service.getCharacteristic(offsetUuid)
         if (offsetChar == null) {
-            tryDirectRead(gatt, characteristic)
+            // For layout/keycode characteristics, skip to next characteristic instead of direct read fallback
+            Log.w(TAG, "Offset characteristic not found for layout/keycode characteristic: ${characteristic.uuid}")
+            currentReading = null
+            startNextRead()
             return
         }
 
@@ -845,7 +901,9 @@ class BleService(private val context: Context) {
         if (!writeSuccess) {
             Log.e(TAG, "Failed to write offset for characteristic: ${characteristic.uuid}")
             pendingOffsetWrite = false
-            tryDirectRead(gatt, characteristic)
+            // Skip to next characteristic instead of trying direct read fallback
+            currentReading = null
+            startNextRead()
         }
     }
 
@@ -860,17 +918,12 @@ class BleService(private val context: Context) {
             Log.d(TAG, "Device bond state during failed read: $bondState")
 
             if (bondState != BluetoothDevice.BOND_BONDED) {
-                // If not bonded, try bonding first
-                Log.d(TAG, "Device not bonded, attempting to create bond for read access")
-                pendingRead = characteristic
-                val bondResult = gatt.device.createBond()
-                if (bondResult) {
-                    Log.d(TAG, "Bond creation initiated for read access")
-                    isBonding = true
-                    return // Wait for bonding to complete
-                } else {
-                    Log.e(TAG, "Failed to initiate bonding for read access")
-                }
+                // If not bonded, report error instead of attempting to bond during read
+                Log.e(TAG, "Device not bonded. Cannot read characteristic ${characteristic.uuid}")
+                // Skip to next read since we won't try to bond during reads
+                currentReading = null
+                startNextRead()
+                return
             }
 
             if (readRetryCount < MAX_READ_RETRIES) {
@@ -979,45 +1032,51 @@ class BleService(private val context: Context) {
     // Handling for Bluetooth bonding receivers
     @SuppressLint("MissingPermission")
     fun handleBondStateChanged(device: BluetoothDevice?, state: Int) {
-        Log.d(TAG, "Bond state changed to: $state for device: ${device?.address}")
+        if (device == null) {
+            Log.w(TAG, "handleBondStateChanged called with null device")
+            return
+        }
+
+        val deviceAddress = device.address
+        Log.d(TAG, "Bond state changed to: $state for device: $deviceAddress")
 
         if (state == BluetoothDevice.BOND_BONDED) {
             Log.d(TAG, "Device bonded successfully")
             isBonding = false
 
-            // If we had a pending read, retry it
-            val gatt = bluetoothGatt
-            val characteristic = pendingRead
+            // Get connection state to determine if this is a new connection or a read retry
+            val connectionState = _connectionState.value
+            val currentDeviceAddress = getCurrentDeviceAddress()
+            // Get current device name from state
+            val currentDeviceName = getCurrentDeviceName()
 
-            if (gatt != null && characteristic != null && device?.address == gatt.device.address) {
-                Log.d(TAG, "Retrying pending read after bonding success")
+            // Check if we're in the connection process or in the middle of a read operation
+            if (connectionState is BleConnectionState.Connecting &&
+                currentDeviceAddress == deviceAddress &&
+                bluetoothGatt == null) {
+                // This bond completion is for a new connection attempt, proceed with connection
+                Log.d(TAG, "Bond completed during connection process, proceeding with GATT connection")
                 handler.postDelayed({
-                    val result = gatt.readCharacteristic(characteristic)
-
-                    if (!result) {
-                        Log.e(TAG, "Retry read failed after bonding, moving to next characteristic")
-                        // If retry fails, continue with next
-                        pendingRead = null
-                        currentReading = null
-                        startNextRead()
-                    } else {
-                        Log.d(TAG, "Retry read successful after bonding")
-                        pendingRead = null
-                    }
-                }, 1000) // Wait a second before retrying
+                    // Proceed with connection now that we're bonded
+                    initiateAppLevelConnection(device, deviceAddress, currentDeviceName)
+                }, 1000) // Small delay to ensure the bond has fully settled
             } else {
-                Log.d(TAG, "No pending read, continuing with normal flow")
-                // Continue with normal flow
-                startNextRead()
+                // Continue with normal flow if needed
+                if (currentReading != null) {
+                    startNextRead()
+                }
             }
-        } else if (state == BluetoothDevice.BOND_NONE && device?.address == bluetoothGatt?.device?.address) {
-            Log.e(TAG, "Bonding failed")
-            isBonding = false
-            pendingRead = null
+        } else if (state == BluetoothDevice.BOND_BONDING) {
+            // Bonding is in progress
+            Log.d(TAG, "Bonding in progress for device: $deviceAddress")
+            isBonding = true
+        } else if (state == BluetoothDevice.BOND_NONE) {
+            Log.e(TAG, "Bonding failed for connected device")
+            // If this is our current connection, notify error
+            _connectionState.value = BleConnectionState.Error("Pairing failed. Please try again.")
 
-            // Continue anyway
-            currentReading = null
-            startNextRead()
+            // Reset flags
+            isBonding = false
         }
     }
 
@@ -1179,8 +1238,11 @@ class BleService(private val context: Context) {
         // Clear any existing state
         currentReading = null
         readRetryCount = 0
+        pendingOffsetWrite = false
         currentOffset = 0
         readingByteBuffer.clear()
+        cachedLayoutData = null
+        cachedKeycodesData = null
 
         // Prepare to read characteristics
         characteristicReadQueue.clear()
@@ -1189,5 +1251,40 @@ class BleService(private val context: Context) {
 
         // Start reading
         startNextRead()
+    }
+
+    /**
+     * Clear all state variables related to read, write, and update operations
+     * This ensures a clean state for new operations and prevents stale data
+     */
+    private fun clearAllOperationState() {
+        Log.d(TAG, "Clearing all operation state variables")
+
+        // Remove any pending handler callbacks
+        handler.removeCallbacksAndMessages(null)
+
+        readRetryCount = 0
+        // Clear read operation state
+        currentReading = null
+        readingByteBuffer.clear()
+        // Clear the characteristic read queue
+        characteristicReadQueue.clear()
+
+        pendingOffsetWrite = false
+        currentOffset = 0
+
+        // Clear cached data
+        cachedLayoutData = null
+        cachedKeycodesData = null
+
+        // Clear update operation state
+        layoutUpdateData = null
+        updateChunks.clear()
+        currentUpdateChunkIndex = 0
+
+        // Clear bonding state
+        isBonding = false
+
+        Log.d(TAG, "All operation state variables cleared")
     }
 }
