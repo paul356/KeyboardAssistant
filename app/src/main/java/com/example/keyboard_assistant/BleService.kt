@@ -31,6 +31,12 @@ class BleService(private val context: Context) {
     private val keycodesUuid = UUID.fromString("0000def3-0000-1000-8000-00805f9b34fb")
     private val keycodesOffsetUuid = UUID.fromString("0000def4-0000-1000-8000-00805f9b34fb")
     private val layoutUpdateUuid = UUID.fromString("0000dff1-0000-1000-8000-00805f9b34fb")
+    
+    // Macro characteristic UUIDs
+    private val macroIdUuid = UUID.fromString("0000e001-0000-1000-8000-00805f9b34fb")       // Macro ID characteristic (write-only)
+    private val macroCharUuid = UUID.fromString("0000e002-0000-1000-8000-00805f9b34fb")     // Macro characteristic (read-only)
+    private val macroOffsetUuid = UUID.fromString("0000e003-0000-1000-8000-00805f9b34fb")   // Macro offset characteristic (write-only)
+    private val macroUpdateUuid = UUID.fromString("0000e004-0000-1000-8000-00805f9b34fb")   // Macro update characteristic (write-only)
 
     // Single connection state flow
     private val _connectionState = MutableStateFlow<BleConnectionState>(BleConnectionState.Disconnected)
@@ -54,11 +60,21 @@ class BleService(private val context: Context) {
     // Cached data to prevent loss between reads
     private var cachedLayoutData: String? = null
     private var cachedKeycodesData: String? = null
+    private var cachedMacroData: Map<Int, String> = emptyMap() // Cache for all macro data (id -> content)
 
     // Layout update state
     private var layoutUpdateData: String? = null
     private var updateChunks = mutableListOf<ByteArray>()
     private var currentUpdateChunkIndex = 0
+
+    // Macro reading state
+    private var macroReadingQueue = mutableListOf<Int>() // Queue of macro IDs to read
+    private var currentMacroReading: Int? = null
+
+    // Macro update state
+    private var macroUpdateData: Map<Int, String> = emptyMap() // macroId -> content
+    private var macroUpdateQueue = mutableListOf<Int>() // Queue of macro IDs to update
+    private var currentMacroUpdating: Int? = null
 
     // Security and connection flags
     private var isBonding = false
@@ -84,6 +100,7 @@ class BleService(private val context: Context) {
             is BleConnectionState.DiscoveringServices -> state.deviceAddress
             is BleConnectionState.ReadingLayoutData -> state.deviceAddress
             is BleConnectionState.ReadingKeycodeData -> state.deviceAddress
+            is BleConnectionState.ReadingMacroData -> state.deviceAddress
             is BleConnectionState.UpdatingLayout -> state.deviceAddress
             else -> null
         }
@@ -97,6 +114,7 @@ class BleService(private val context: Context) {
             is BleConnectionState.DiscoveringServices -> state.deviceName
             is BleConnectionState.ReadingLayoutData -> state.deviceName
             is BleConnectionState.ReadingKeycodeData -> state.deviceName
+            is BleConnectionState.ReadingMacroData -> state.deviceName
             is BleConnectionState.UpdatingLayout -> state.deviceName
             else -> "Unknown Device"
         }
@@ -524,6 +542,7 @@ class BleService(private val context: Context) {
                     val layoutCharacteristic = targetService.getCharacteristic(layoutUuid)
                     val keycodesCharacteristic = targetService.getCharacteristic(keycodesUuid)
                     val layoutUpdateCharacteristic = targetService.getCharacteristic(layoutUpdateUuid)
+                    val macroCharacteristic = targetService.getCharacteristic(macroCharUuid)
 
                     // Reset buffers and queues
                     readingByteBuffer.clear()
@@ -532,9 +551,21 @@ class BleService(private val context: Context) {
                     characteristicReadQueue.add(layoutUuid)
                     characteristicReadQueue.add(keycodesUuid)
 
+                    // Initialize macro reading queue (read all 32 macros)
+                    macroReadingQueue.clear()
+                    for (macroId in 0..31) {
+                        macroReadingQueue.add(macroId)
+                    }
+
                     // If we have pending layout updates, process them
                     if (layoutUpdateData != null && layoutUpdateCharacteristic != null) {
                         sendLayoutUpdateChunks(gatt, layoutUpdateCharacteristic)
+                    }
+                    // If we have pending macro updates, process them  
+                    else if (macroUpdateData.isNotEmpty()) {
+                        macroUpdateQueue.clear()
+                        macroUpdateQueue.addAll(macroUpdateData.keys)
+                        startNextMacroUpdate()
                     } else {
                         // Otherwise start normal characteristic read
                         startNextRead()
@@ -577,6 +608,12 @@ class BleService(private val context: Context) {
             handler.removeCallbacksAndMessages(null) // Remove timeout handler
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                // Check if this is a macro read
+                if (characteristic.uuid == macroCharUuid) {
+                    handleMacroRead(characteristic, status)
+                    return
+                }
+
                 // Get data using the modern API (using read operation result from callback)
                 // If value is null, we need to read it directly from the GATT operation
                 // Fix: We need to get the characteristic value when the value parameter is null
@@ -709,6 +746,33 @@ class BleService(private val context: Context) {
                         startNextRead()
                     }
                 }
+                // Check if this was a macro ID write for reading
+                else if (characteristic.uuid == macroIdUuid && pendingMacroCallback != null) {
+                    Log.d(TAG, "Macro ID write successful for reading")
+                    val callback = pendingMacroCallback!!
+                    pendingMacroCallback = null
+                    callback(true)
+                }
+                // Check if this was a macro ID write for updating
+                else if (characteristic.uuid == macroIdUuid && pendingMacroUpdateCallback != null) {
+                    Log.d(TAG, "Macro ID write successful for updating")
+                    val callback = pendingMacroUpdateCallback!!
+                    pendingMacroUpdateCallback = null
+                    callback(true)
+                }
+                // Check if this was a macro content update
+                else if (characteristic.uuid == macroUpdateUuid) {
+                    Log.d(TAG, "Macro content update successful for macro ${currentMacroUpdating}")
+                    // Update our cached data
+                    val macroId = currentMacroUpdating
+                    if (macroId != null && macroUpdateData.containsKey(macroId)) {
+                        val updatedMacroData = cachedMacroData.toMutableMap()
+                        updatedMacroData[macroId] = macroUpdateData[macroId]!!
+                        cachedMacroData = updatedMacroData
+                    }
+                    currentMacroUpdating = null
+                    startNextMacroUpdate()
+                }
             } else {
                 // Handle different types of write failures
                 if (characteristic.uuid == layoutUpdateUuid) {
@@ -718,6 +782,18 @@ class BleService(private val context: Context) {
                     pendingOffsetWrite = false
                     currentReading = null
                     startNextRead()
+                } else if (characteristic.uuid == macroIdUuid) {
+                    // Handle macro ID write failures
+                    Log.e(TAG, "Macro ID write failed")
+                    pendingMacroCallback?.invoke(false)
+                    pendingMacroCallback = null
+                    pendingMacroUpdateCallback?.invoke(false)
+                    pendingMacroUpdateCallback = null
+                } else if (characteristic.uuid == macroUpdateUuid) {
+                    // Handle macro content write failures
+                    Log.e(TAG, "Macro content write failed for macro ${currentMacroUpdating}")
+                    currentMacroUpdating = null
+                    startNextMacroUpdate()
                 }
             }
         }
@@ -789,21 +865,28 @@ class BleService(private val context: Context) {
                 currentReading = null
             }
         } else if (characteristicReadQueue.isEmpty() && currentReading == null) {
-            // All characteristics have been processed
-            // Use our cached data to create the Connected state
-            if (cachedLayoutData == null && cachedKeycodesData == null) {
-                Log.e(TAG, "Failed to read any data from device")
-                _connectionState.value = BleConnectionState.Error("Failed to read data")
+            // All standard characteristics have been processed, now read macros
+            if (macroReadingQueue.isNotEmpty()) {
+                Log.d(TAG, "Starting macro reading, ${macroReadingQueue.size} macros to read")
+                startNextMacroRead()
             } else {
-                Log.d(TAG, "All characteristics read, moving to Connected state")
-                Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars")
-                val deviceName = getCurrentDeviceName()
-                _connectionState.value = BleConnectionState.Connected(
-                    deviceAddress = deviceAddress,
-                    deviceName = deviceName,
-                    layoutData = cachedLayoutData,
-                    keycodesData = cachedKeycodesData
-                )
+                // All characteristics and macros have been processed
+                // Use our cached data to create the Connected state
+                if (cachedLayoutData == null && cachedKeycodesData == null) {
+                    Log.e(TAG, "Failed to read any data from device")
+                    _connectionState.value = BleConnectionState.Error("Failed to read data")
+                } else {
+                    Log.d(TAG, "All characteristics read, moving to Connected state")
+                    Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars, Macros: ${cachedMacroData.size}")
+                    val deviceName = getCurrentDeviceName()
+                    _connectionState.value = BleConnectionState.Connected(
+                        deviceAddress = deviceAddress,
+                        deviceName = deviceName,
+                        layoutData = cachedLayoutData,
+                        keycodesData = cachedKeycodesData,
+                        macroData = cachedMacroData
+                    )
+                }
             }
         }
     }
@@ -1014,7 +1097,8 @@ class BleService(private val context: Context) {
                 deviceAddress = deviceAddress,
                 deviceName = getCurrentDeviceName(),
                 layoutData = cachedLayoutData,
-                keycodesData = cachedKeycodesData
+                keycodesData = cachedKeycodesData,
+                macroData = cachedMacroData
             )
         }
 
@@ -1243,15 +1327,363 @@ class BleService(private val context: Context) {
         readingByteBuffer.clear()
         cachedLayoutData = null
         cachedKeycodesData = null
+        cachedMacroData = emptyMap()
 
         // Prepare to read characteristics
         characteristicReadQueue.clear()
         characteristicReadQueue.add(layoutUuid)
         characteristicReadQueue.add(keycodesUuid)
+        
+        // Initialize macro reading queue (read all 32 macros)
+        macroReadingQueue.clear()
+        for (macroId in 0..31) {
+            macroReadingQueue.add(macroId)
+        }
 
         // Start reading
         startNextRead()
     }
+
+    // ===== MACRO OPERATIONS =====
+
+    /**
+     * Start reading the next macro in the queue
+     */
+    @SuppressLint("MissingPermission")
+    private fun startNextMacroRead() {
+        val gatt = bluetoothGatt
+        if (gatt == null) {
+            Log.e(TAG, "startNextMacroRead failed: BluetoothGatt is null")
+            _connectionState.value = BleConnectionState.Error("Connection lost")
+            return
+        }
+
+        if (macroReadingQueue.isEmpty()) {
+            Log.d(TAG, "All macros read, moving to Connected state")
+            finishDataReading()
+            return
+        }
+
+        val macroId = macroReadingQueue.removeAt(0)
+        currentMacroReading = macroId
+        Log.d(TAG, "Reading macro $macroId, ${macroReadingQueue.size} remaining")
+
+        // Update connection state to show macro reading progress
+        val deviceAddress = getCurrentDeviceAddress() ?: return
+        val deviceName = getCurrentDeviceName()
+        val macrosRead = 32 - macroReadingQueue.size - 1 // -1 because we just removed one from queue
+        _connectionState.value = BleConnectionState.ReadingMacroData(
+            deviceAddress = deviceAddress,
+            deviceName = deviceName,
+            macrosRead = macrosRead,
+            totalMacros = 32
+        )
+
+        // First write the macro ID
+        writeMacroId(gatt, macroId) { success ->
+            if (success) {
+                // Then read the macro content
+                readMacroContent(gatt)
+            } else {
+                Log.e(TAG, "Failed to write macro ID $macroId, skipping")
+                currentMacroReading = null
+                startNextMacroRead() // Try next macro
+            }
+        }
+    }
+
+    /**
+     * Write macro ID to the macro ID characteristic
+     */
+    @SuppressLint("MissingPermission")
+    private fun writeMacroId(gatt: BluetoothGatt, macroId: Int, callback: (Boolean) -> Unit) {
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            Log.e(TAG, "Service not found for macro ID write")
+            callback(false)
+            return
+        }
+
+        val macroIdChar = service.getCharacteristic(macroIdUuid)
+        if (macroIdChar == null) {
+            Log.e(TAG, "Macro ID characteristic not found")
+            callback(false)
+            return
+        }
+
+        // Create byte array for macro ID (1 byte)
+        val macroIdBytes = ByteArray(1)
+        macroIdBytes[0] = macroId.toByte()
+
+        // Store callback for onCharacteristicWrite
+        pendingMacroCallback = callback
+
+        // Write the macro ID
+        var writeSuccess = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val writeResult = gatt.writeCharacteristic(
+                macroIdChar,
+                macroIdBytes,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            )
+            writeSuccess = (writeResult == 0)
+        } else {
+            @Suppress("DEPRECATION")
+            macroIdChar.value = macroIdBytes
+            @Suppress("DEPRECATION")
+            writeSuccess = gatt.writeCharacteristic(macroIdChar)
+        }
+
+        if (!writeSuccess) {
+            Log.e(TAG, "Failed to initiate macro ID write for macro $macroId")
+            pendingMacroCallback = null
+            callback(false)
+        }
+    }
+
+    /**
+     * Read macro content from the macro characteristic
+     */
+    @SuppressLint("MissingPermission")
+    private fun readMacroContent(gatt: BluetoothGatt) {
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            Log.e(TAG, "Service not found for macro content read")
+            currentMacroReading = null
+            startNextMacroRead()
+            return
+        }
+
+        val macroChar = service.getCharacteristic(macroCharUuid)
+        if (macroChar == null) {
+            Log.e(TAG, "Macro characteristic not found")
+            currentMacroReading = null
+            startNextMacroRead()
+            return
+        }
+
+        // Set up read timeout
+        handler.postDelayed({
+            if (currentMacroReading != null) {
+                Log.w(TAG, "Macro read timeout for macro $currentMacroReading")
+                currentMacroReading = null
+                startNextMacroRead()
+            }
+        }, READ_TIMEOUT_MS)
+
+        val readResult = gatt.readCharacteristic(macroChar)
+        if (!readResult) {
+            Log.e(TAG, "Failed to initiate macro content read")
+            currentMacroReading = null
+            startNextMacroRead()
+        }
+    }
+
+    /**
+     * Handle macro characteristic read result
+     */
+    private fun handleMacroRead(characteristic: BluetoothGattCharacteristic, status: Int) {
+        handler.removeCallbacksAndMessages(null) // Remove timeout
+
+        val macroId = currentMacroReading
+        if (macroId == null) {
+            Log.w(TAG, "Received macro read but no current macro reading")
+            return
+        }
+
+        if (status == BluetoothGatt.GATT_SUCCESS) {
+            val data = characteristic.value ?: ByteArray(0)
+            val macroContent = String(data).trim()
+            
+            // Update cached macro data
+            val updatedMacroData = cachedMacroData.toMutableMap()
+            updatedMacroData[macroId] = macroContent
+            cachedMacroData = updatedMacroData
+            
+            Log.d(TAG, "Read macro $macroId: ${macroContent.take(50)}${if (macroContent.length > 50) "..." else ""}")
+        } else {
+            Log.e(TAG, "Failed to read macro $macroId, status: $status")
+        }
+
+        currentMacroReading = null
+        startNextMacroRead()
+    }
+
+    /**
+     * Send macro updates to the keyboard
+     */
+    @SuppressLint("MissingPermission")
+    fun sendMacroUpdates(macroUpdates: Map<Int, String>) {
+        Log.d(TAG, "sendMacroUpdates called with ${macroUpdates.size} macros")
+        val deviceAddress = getCurrentDeviceAddress()
+        if (deviceAddress == null) {
+            Log.e(TAG, "sendMacroUpdates failed: Not connected")
+            _connectionState.value = BleConnectionState.Error("Not connected")
+            return
+        }
+
+        if (macroUpdates.isEmpty()) {
+            Log.d(TAG, "No macro updates to send")
+            return
+        }
+
+        macroUpdateData = macroUpdates
+        macroUpdateQueue.clear()
+        macroUpdateQueue.addAll(macroUpdates.keys)
+
+        Log.d(TAG, "Starting macro updates for ${macroUpdateQueue.size} macros")
+        startNextMacroUpdate()
+    }
+
+    /**
+     * Start updating the next macro in the queue
+     */
+    @SuppressLint("MissingPermission")
+    private fun startNextMacroUpdate() {
+        val gatt = bluetoothGatt
+        if (gatt == null) {
+            Log.e(TAG, "startNextMacroUpdate failed: BluetoothGatt is null")
+            _connectionState.value = BleConnectionState.Error("Connection lost")
+            return
+        }
+
+        if (macroUpdateQueue.isEmpty()) {
+            Log.d(TAG, "All macro updates completed")
+            // Clear update data
+            macroUpdateData = emptyMap()
+            currentMacroUpdating = null
+            return
+        }
+
+        val macroId = macroUpdateQueue.removeAt(0)
+        val macroContent = macroUpdateData[macroId] ?: ""
+        currentMacroUpdating = macroId
+
+        Log.d(TAG, "Updating macro $macroId with content: ${macroContent.take(50)}${if (macroContent.length > 50) "..." else ""}")
+
+        // First write the macro ID
+        writeMacroIdForUpdate(gatt, macroId) { success ->
+            if (success) {
+                // Then write the macro content
+                writeMacroContent(gatt, macroContent)
+            } else {
+                Log.e(TAG, "Failed to write macro ID $macroId for update, skipping")
+                currentMacroUpdating = null
+                startNextMacroUpdate()
+            }
+        }
+    }
+
+    /**
+     * Write macro ID for update operation
+     */
+    @SuppressLint("MissingPermission")
+    private fun writeMacroIdForUpdate(gatt: BluetoothGatt, macroId: Int, callback: (Boolean) -> Unit) {
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            callback(false)
+            return
+        }
+
+        val macroIdChar = service.getCharacteristic(macroIdUuid)
+        if (macroIdChar == null) {
+            callback(false)
+            return
+        }
+
+        val macroIdBytes = ByteArray(1)
+        macroIdBytes[0] = macroId.toByte()
+
+        pendingMacroUpdateCallback = callback
+
+        var writeSuccess = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val writeResult = gatt.writeCharacteristic(
+                macroIdChar,
+                macroIdBytes,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            )
+            writeSuccess = (writeResult == 0)
+        } else {
+            @Suppress("DEPRECATION")
+            macroIdChar.value = macroIdBytes
+            @Suppress("DEPRECATION")
+            writeSuccess = gatt.writeCharacteristic(macroIdChar)
+        }
+
+        if (!writeSuccess) {
+            pendingMacroUpdateCallback = null
+            callback(false)
+        }
+    }
+
+    /**
+     * Write macro content to the macro update characteristic
+     */
+    @SuppressLint("MissingPermission")
+    private fun writeMacroContent(gatt: BluetoothGatt, content: String) {
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            Log.e(TAG, "Service not found for macro content write")
+            currentMacroUpdating = null
+            startNextMacroUpdate()
+            return
+        }
+
+        val macroUpdateChar = service.getCharacteristic(macroUpdateUuid)
+        if (macroUpdateChar == null) {
+            Log.e(TAG, "Macro update characteristic not found")
+            currentMacroUpdating = null
+            startNextMacroUpdate()
+            return
+        }
+
+        val contentBytes = content.toByteArray()
+        
+        var writeSuccess = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val writeResult = gatt.writeCharacteristic(
+                macroUpdateChar,
+                contentBytes,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            )
+            writeSuccess = (writeResult == 0)
+        } else {
+            @Suppress("DEPRECATION")
+            macroUpdateChar.value = contentBytes
+            @Suppress("DEPRECATION")
+            writeSuccess = gatt.writeCharacteristic(macroUpdateChar)
+        }
+
+        if (!writeSuccess) {
+            Log.e(TAG, "Failed to write macro content for macro ${currentMacroUpdating}")
+            currentMacroUpdating = null
+            startNextMacroUpdate()
+        }
+    }
+
+    /**
+     * Finish data reading and move to Connected state
+     */
+    private fun finishDataReading() {
+        val deviceAddress = getCurrentDeviceAddress() ?: return
+        val deviceName = getCurrentDeviceName()
+        
+        Log.d(TAG, "All data read, moving to Connected state")
+        Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars, Macros: ${cachedMacroData.size}")
+        
+        _connectionState.value = BleConnectionState.Connected(
+            deviceAddress = deviceAddress,
+            deviceName = deviceName,
+            layoutData = cachedLayoutData,
+            keycodesData = cachedKeycodesData,
+            macroData = cachedMacroData
+        )
+    }
+
+    // Add callback storage for macro operations
+    private var pendingMacroCallback: ((Boolean) -> Unit)? = null
+    private var pendingMacroUpdateCallback: ((Boolean) -> Unit)? = null
 
     /**
      * Clear all state variables related to read, write, and update operations
@@ -1276,11 +1708,19 @@ class BleService(private val context: Context) {
         // Clear cached data
         cachedLayoutData = null
         cachedKeycodesData = null
+        cachedMacroData = emptyMap()
 
         // Clear update operation state
         layoutUpdateData = null
         updateChunks.clear()
         currentUpdateChunkIndex = 0
+
+        // Clear macro operation state
+        macroReadingQueue.clear()
+        currentMacroReading = null
+        macroUpdateData = emptyMap()
+        macroUpdateQueue.clear()
+        currentMacroUpdating = null
 
         // Clear bonding state
         isBonding = false

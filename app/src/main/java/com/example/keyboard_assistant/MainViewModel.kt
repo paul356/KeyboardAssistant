@@ -84,6 +84,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _disconnectInstructionsData = MutableStateFlow<DisconnectInstructionsData?>(null)
     val disconnectInstructionsData = _disconnectInstructionsData.asStateFlow()
 
+    // Macro states
+    private val _macroState = MutableStateFlow(MacroState())
+    val macroState = _macroState.asStateFlow()
+
+    // Tab selection
+    private val _selectedTab = MutableStateFlow(MainTab.KEYBOARD)
+    val selectedTab = _selectedTab.asStateFlow()
+
     init {
         // Load saved sync target device
         _syncTargetDevice.value = prefs.getString("syncTargetDevice", null)
@@ -155,6 +163,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
 
+                    is BleConnectionState.ReadingMacroData -> {
+                        _keyboardState.value = _keyboardState.value.copy(
+                            bleConnectionState = state,
+                            syncStatus = SyncStatus.SYNCING
+                        )
+                    }
+
                     is BleConnectionState.Connected -> {
                         _isScanning.value = false
 
@@ -182,6 +197,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     loadSavedLayoutInternal(savedLayout)
                                 }
                             }
+                        }
+                        
+                        // Process macro data if available
+                        if (state.macroData.isNotEmpty()) {
+                            Log.d(TAG, "Updating macro state with ${state.macroData.size} macros from BLE")
+                            updateMacrosFromBle(state.macroData)
                         }
                     }
 
@@ -500,20 +521,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Priority 1: If we have modified keys, upload them immediately (preserves local changes)
-        if (currentState.modifiedKeysCount > 0) {
-            val layout = currentState.keyboardLayout
-            if (layout != null) {
-                Log.d(TAG, "Found ${currentState.modifiedKeysCount} modified keys, generating layout JSON...")
-                val layoutJson = KeyboardLayoutParser.generateLayoutJson(layout)
-                Log.d(TAG, "Generated layout JSON: ${layoutJson.take(200)}...") // Log first 200 chars
-                Log.d(TAG, "Sending layout update to device...")
+        // Priority 1: If we have modified keys or macros, upload them immediately (preserves local changes)
+        val modifiedMacrosCount = getModifiedMacrosCount()
+        if (currentState.modifiedKeysCount > 0 || modifiedMacrosCount > 0) {
+            Log.d(TAG, "Found ${currentState.modifiedKeysCount} modified keys and $modifiedMacrosCount modified macros")
+            
+            // Send keyboard layout updates if there are modified keys
+            if (currentState.modifiedKeysCount > 0) {
+                val layout = currentState.keyboardLayout
+                if (layout != null) {
+                    Log.d(TAG, "Generating layout JSON for ${currentState.modifiedKeysCount} modified keys...")
+                    val layoutJson = KeyboardLayoutParser.generateLayoutJson(layout)
+                    Log.d(TAG, "Generated layout JSON: ${layoutJson.take(200)}...") // Log first 200 chars
+                    Log.d(TAG, "Sending layout update to device...")
 
-                // Mark that we're expecting a post-sync refresh
-                expectingPostSyncRefresh = true
+                    // Mark that we're expecting a post-sync refresh
+                    expectingPostSyncRefresh = true
 
-                bleService.sendLayoutUpdate(layoutJson)
+                    bleService.sendLayoutUpdate(layoutJson)
+                }
             }
+            
+            // Send macro updates if there are modified macros
+            if (modifiedMacrosCount > 0) {
+                Log.d(TAG, "Sending macro updates to device...")
+                sendMacroUpdates()
+            }
+            
             return
         }
 
@@ -1031,5 +1065,119 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.e(TAG, "Failed to open Bluetooth settings from dialog: ${e.message}", e)
         }
         hideDisconnectInstructionsDialog()
+    }
+
+    // Macro Management Functions
+
+    /**
+     * Set the selected tab
+     */
+    fun setSelectedTab(tab: MainTab) {
+        _selectedTab.value = tab
+    }
+
+    /**
+     * Update a macro's content
+     */
+    fun updateMacro(macroId: Int, content: String) {
+        val currentState = _macroState.value
+        val updatedMacros = currentState.macros.map { macro ->
+            if (macro.id == macroId) {
+                macro.copy(content = content, isModified = true)
+            } else {
+                macro
+            }
+        }
+        
+        val modifiedIds = currentState.modifiedMacroIds + macroId
+        
+        _macroState.value = currentState.copy(
+            macros = updatedMacros,
+            modifiedMacroIds = modifiedIds
+        )
+        
+        Log.d(TAG, "Updated macro $macroId with content: ${content.take(50)}...")
+    }
+
+    /**
+     * Get modified macros count
+     */
+    fun getModifiedMacrosCount(): Int {
+        return _macroState.value.modifiedMacroIds.size
+    }
+
+    /**
+     * Reset macro modifications (mark as synced)
+     */
+    private fun resetMacroModifications() {
+        val currentState = _macroState.value
+        val resetMacros = currentState.macros.map { macro ->
+            macro.copy(isModified = false)
+        }
+        
+        _macroState.value = currentState.copy(
+            macros = resetMacros,
+            modifiedMacroIds = emptySet()
+        )
+        
+        Log.d(TAG, "Reset macro modifications")
+    }
+
+    /**
+     * Load macros from device (placeholder for future BLE implementation)
+     */
+    /**
+     * Load macros from device - this will be called when BLE connection provides macro data
+     */
+    private fun loadMacrosFromDevice() {
+        // This function will be triggered by the BLE connection process
+        // The actual macro loading happens in the BLE service during connection
+        // We just need to update our state when the data arrives
+        Log.d(TAG, "Macro loading initiated - will be handled by BLE service during connection")
+    }
+
+    /**
+     * Update macro state with data from BLE service
+     */
+    fun updateMacrosFromBle(macroData: Map<Int, String>) {
+        val updatedMacros = (0..31).map { macroId ->
+            Macro(
+                id = macroId,
+                content = macroData[macroId] ?: "",
+                isModified = false
+            )
+        }
+        
+        _macroState.value = _macroState.value.copy(
+            macros = updatedMacros,
+            modifiedMacroIds = emptySet(),
+            isLoaded = true
+        )
+        
+        Log.d(TAG, "Updated macro state with ${macroData.size} macros from BLE")
+    }
+
+    /**
+     * Send macro updates to device (placeholder for future BLE implementation)
+     */
+    private fun sendMacroUpdates() {
+        val modifiedMacros = _macroState.value.macros.filter { it.isModified }
+        if (modifiedMacros.isEmpty()) {
+            Log.d(TAG, "No modified macros to send")
+            return
+        }
+        
+        Log.d(TAG, "Sending ${modifiedMacros.size} modified macros to device...")
+        
+        // Create a map of macro ID to content for modified macros
+        val macroUpdates = modifiedMacros.associate { it.id to it.content }
+        
+        // Send macro updates via BLE
+        bleService.sendMacroUpdates(macroUpdates)
+        
+        // Reset modifications as the sync is now handled by BLE service
+        resetMacroModifications()
+        
+        Log.d(TAG, "Macro sync completed - sent to BLE service")
     }
 }

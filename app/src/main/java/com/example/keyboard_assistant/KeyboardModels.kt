@@ -608,12 +608,16 @@ sealed class BleConnectionState {
     // Reading keycode data
     data class ReadingKeycodeData(val deviceAddress: String, val deviceName: String = "Unknown Device", val bytesRead: Int = 0) : BleConnectionState()
 
+    // Reading macro data
+    data class ReadingMacroData(val deviceAddress: String, val deviceName: String = "Unknown Device", val macrosRead: Int = 0, val totalMacros: Int = 32) : BleConnectionState()
+
     // Connected with data
     data class Connected(
         val deviceAddress: String,
         val deviceName: String = "Unknown Device",
         val layoutData: String?,
-        val keycodesData: String?
+        val keycodesData: String?,
+        val macroData: Map<Int, String> = emptyMap()
     ) : BleConnectionState()
 
     // Sending layout update
@@ -636,6 +640,7 @@ sealed class BleConnectionState {
             is DiscoveringServices -> "Discovering services on $deviceName..."
             is ReadingLayoutData -> "Reading layout data from $deviceName... (${bytesRead} bytes)"
             is ReadingKeycodeData -> "Reading keycode data from $deviceName... (${bytesRead} bytes)"
+            is ReadingMacroData -> "Reading macro data from $deviceName... (${macrosRead}/${totalMacros})"
             is Connected -> "Connected to $deviceName"
             is UpdatingLayout -> "Updating layout on $deviceName (${currentChunk}/${totalChunks})..."
             is Error -> message
@@ -676,3 +681,29 @@ data class DisconnectInstructionsData(
     val deviceAddress: String,
     val deviceName: String
 )
+
+/**
+ * Representation of a single macro
+ */
+data class Macro(
+    val id: Int, // Macro ID (0-31)
+    val content: String, // Macro content string
+    val isModified: Boolean = false // Flag to indicate this macro has been modified locally
+)
+
+/**
+ * Represents the state of all macros
+ */
+data class MacroState(
+    val macros: List<Macro> = (0..31).map { Macro(id = it, content = "") }, // 32 macros by default
+    val modifiedMacroIds: Set<Int> = emptySet(), // Track which macros have been modified
+    val isLoaded: Boolean = false // Whether macros have been loaded from device
+)
+
+/**
+ * Tab selection for the main UI
+ */
+enum class MainTab {
+    KEYBOARD,
+    MACROS
+}

@@ -280,14 +280,13 @@ fun SimplifiedMainScreen(
     val currentLayer by viewModel.currentLayer.collectAsState()
     val totalLayers by viewModel.totalLayers.collectAsState()
     val syncTargetDevice by viewModel.syncTargetDevice.collectAsState()
+    val selectedTab by viewModel.selectedTab.collectAsState()
+    val macroState by viewModel.macroState.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
 
     // Track long press state
     var isLongPressing by remember { mutableStateOf(false) }
-
-    // No longer setting hardcoded default physical layout
-    // The layout will be determined from the "keyboard-name" field in the JSON
 
     Column(
         modifier = modifier
@@ -295,20 +294,52 @@ fun SimplifiedMainScreen(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Keyboard layout fills most of the screen
+        // Tab Row
+        TabRow(
+            selectedTabIndex = selectedTab.ordinal,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Tab(
+                selected = selectedTab == MainTab.KEYBOARD,
+                onClick = { viewModel.setSelectedTab(MainTab.KEYBOARD) },
+                text = { Text("Keyboard") }
+            )
+            Tab(
+                selected = selectedTab == MainTab.MACROS,
+                onClick = { viewModel.setSelectedTab(MainTab.MACROS) },
+                text = { Text("Macros") }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Content area that fills most of the screen
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            KeyboardLayoutView(
-                keyboardLayout = keyboardState.keyboardLayout,
-                currentLayer = currentLayer,
-                totalLayers = totalLayers,
-                onLayerChange = { viewModel.setCurrentLayer(it) },
-                onKeyClick = { viewModel.selectKey(it) },
-                modifier = Modifier.fillMaxSize()
-            )
+            when (selectedTab) {
+                MainTab.KEYBOARD -> {
+                    KeyboardLayoutView(
+                        keyboardLayout = keyboardState.keyboardLayout,
+                        currentLayer = currentLayer,
+                        totalLayers = totalLayers,
+                        onLayerChange = { viewModel.setCurrentLayer(it) },
+                        onKeyClick = { viewModel.selectKey(it) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                MainTab.MACROS -> {
+                    MacroManagerView(
+                        macroState = macroState,
+                        onMacroUpdate = { macroId, content ->
+                            viewModel.updateMacro(macroId, content)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -338,16 +369,19 @@ fun SimplifiedMainScreen(
                     .height(60.dp)
             )
 
-            // Saved Layouts button
-            SavedLayoutsButton(
-                onClick = { viewModel.showSavedLayoutsDialog() },
-                modifier = Modifier
-                    .width(60.dp)
-                    .height(60.dp)
-            )
+            // Saved Layouts button (only show for keyboard tab)
+            if (selectedTab == MainTab.KEYBOARD) {
+                SavedLayoutsButton(
+                    onClick = { viewModel.showSavedLayoutsDialog() },
+                    modifier = Modifier
+                        .width(60.dp)
+                        .height(60.dp)
+                )
+            }
         }
 
         // Status text - shows detailed information only when syncing or error
+        val totalModifications = keyboardState.modifiedKeysCount + viewModel.getModifiedMacrosCount()
         Text(
             text = when {
                 // Show detailed connection state information during sync operations
@@ -367,6 +401,10 @@ fun SimplifiedMainScreen(
                             val state = keyboardState.bleConnectionState as BleConnectionState.ReadingKeycodeData
                             "Reading keycode data... (${state.bytesRead} bytes)"
                         }
+                        is BleConnectionState.ReadingMacroData -> {
+                            val state = keyboardState.bleConnectionState as BleConnectionState.ReadingMacroData
+                            "Reading macro data... (${state.macrosRead}/${state.totalMacros})"
+                        }
                         is BleConnectionState.UpdatingLayout -> {
                             val state = keyboardState.bleConnectionState as BleConnectionState.UpdatingLayout
                             "Updating layout... (${state.currentChunk}/${state.totalChunks})"
@@ -385,12 +423,18 @@ fun SimplifiedMainScreen(
                     }
                 }
 
-                // Show modified keys count when not syncing or in error
+                // Show modified count when not syncing or in error
                 else -> {
-                    if (keyboardState.modifiedKeysCount > 0) {
-                        "${keyboardState.modifiedKeysCount} key${if (keyboardState.modifiedKeysCount == 1) "" else "s"} modified"
-                    } else {
-                        ""
+                    when {
+                        totalModifications > 0 -> {
+                            val keyText = if (keyboardState.modifiedKeysCount > 0) 
+                                "${keyboardState.modifiedKeysCount} key${if (keyboardState.modifiedKeysCount == 1) "" else "s"}" else ""
+                            val macroText = if (viewModel.getModifiedMacrosCount() > 0) 
+                                "${viewModel.getModifiedMacrosCount()} macro${if (viewModel.getModifiedMacrosCount() == 1) "" else "s"}" else ""
+                            
+                            listOf(keyText, macroText).filter { it.isNotEmpty() }.joinToString(", ") + " modified"
+                        }
+                        else -> ""
                     }
                 }
             },
