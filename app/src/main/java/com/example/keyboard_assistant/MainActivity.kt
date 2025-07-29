@@ -403,7 +403,7 @@ fun SimplifiedMainScreen(
                         }
                         is BleConnectionState.ReadingMacroData -> {
                             val state = keyboardState.bleConnectionState as BleConnectionState.ReadingMacroData
-                            "Reading macro data... (${state.macrosRead}/${state.totalMacros})"
+                            "Reading macro data... (${state.bytesRead} bytes)"
                         }
                         is BleConnectionState.UpdatingLayout -> {
                             val state = keyboardState.bleConnectionState as BleConnectionState.UpdatingLayout
@@ -478,26 +478,30 @@ fun SyncButton(
     // Use Surface with combinedClickable modifier to handle both click types
     Surface(
         modifier = modifier
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        Log.d("SyncButton", "Press detected")
-                        onPressStarted()
-                        try {
-                            awaitRelease()
-                        } finally {
-                            onPressEnded()
+            .pointerInput(syncStatus) {
+                if (syncStatus != SyncStatus.SYNCING) {
+                    detectTapGestures(
+                        onPress = {
+                            Log.d("SyncButton", "Press detected")
+                            onPressStarted()
+                            try {
+                                awaitRelease()
+                            } finally {
+                                onPressEnded()
+                            }
+                        },
+                        onTap = {
+                            Log.d("SyncButton", "Tap detected")
+                            onClick()
+                        },
+                        onLongPress = {
+                            Log.d("SyncButton", "Long press detected")
+                            onLongPress()
                         }
-                    },
-                    onTap = {
-                        Log.d("SyncButton", "Tap detected")
-                        onClick()
-                    },
-                    onLongPress = {
-                        Log.d("SyncButton", "Long press detected")
-                        onLongPress()
-                    }
-                )
+                    )
+                } else {
+                    Log.d("SyncButton", "Sync in progress - ignoring user input")
+                }
             },
         color = buttonColor,
         shape = MaterialTheme.shapes.small,

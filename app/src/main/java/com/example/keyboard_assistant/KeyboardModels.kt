@@ -609,7 +609,7 @@ sealed class BleConnectionState {
     data class ReadingKeycodeData(val deviceAddress: String, val deviceName: String = "Unknown Device", val bytesRead: Int = 0) : BleConnectionState()
 
     // Reading macro data
-    data class ReadingMacroData(val deviceAddress: String, val deviceName: String = "Unknown Device", val macrosRead: Int = 0, val totalMacros: Int = 32) : BleConnectionState()
+    data class ReadingMacroData(val deviceAddress: String, val deviceName: String = "Unknown Device", val bytesRead: Int = 0) : BleConnectionState()
 
     // Connected with data
     data class Connected(
@@ -640,7 +640,7 @@ sealed class BleConnectionState {
             is DiscoveringServices -> "Discovering services on $deviceName..."
             is ReadingLayoutData -> "Reading layout data from $deviceName... (${bytesRead} bytes)"
             is ReadingKeycodeData -> "Reading keycode data from $deviceName... (${bytesRead} bytes)"
-            is ReadingMacroData -> "Reading macro data from $deviceName... (${macrosRead}/${totalMacros})"
+            is ReadingMacroData -> "Reading macro data from $deviceName... (${bytesRead} bytes)"
             is Connected -> "Connected to $deviceName"
             is UpdatingLayout -> "Updating layout on $deviceName (${currentChunk}/${totalChunks})..."
             is Error -> message
