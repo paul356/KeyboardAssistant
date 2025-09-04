@@ -11,7 +11,7 @@ object KeyboardDimensionsInitializer {
     private val predefinedLayouts = listOf(
         """
             {
-                "name" : "ninjia-keyboard-v1",
+                "name" : "ninja-keyboard-v1",
                 "dimensions": [
 		    		[
 		    			{"layout-pos" : 0, "corners" : [[0, 0], [1, 0], [1, 1], [0, 1]] },
@@ -98,14 +98,14 @@ object KeyboardDimensionsInitializer {
 
         """
             {
-                "name" : "ninjia-keyboard-v1.4",
+                "name" : "ninja-keyboard-v1.4",
                 "dimensions": [
 		            [
 			            {"layout-pos" : 0, "corners" : [[0, 0], [1, 0], [1, 1], [0, 1]] },
 			            {"layout-pos" : 1, "corners" : [[1, 0], [2, 0], [2, 1], [1, 1]] },
 			            {"layout-pos" : 2, "corners" : [[2, 0], [3, 0], [3, 1], [2, 1]] },
 			            {"layout-pos" : 3, "corners" : [[3, 0], [4, 0], [4, 1], [3, 1]] },
-			            {"layout-pos" : 4, "corners" : [[4, 0], [5, 0], [5, 1], [4, 1]] }   ,
+			            {"layout-pos" : 4, "corners" : [[4, 0], [5, 0], [5, 1], [4, 1]] },
 			            {"layout-pos" : 5, "corners" : [[5, 0], [6, 0], [6, 1], [5, 1]] },
 			            {"layout-pos" : 6, "corners" : [[6, 0], [7, 0], [7, 1], [6, 1]] },
 			            {"layout-pos" : 7, "corners" : [[7, 0], [8, 0], [8, 1], [7, 1]] },
@@ -114,7 +114,7 @@ object KeyboardDimensionsInitializer {
 			            {"layout-pos" : 10, "corners" : [[10, 0], [11, 0], [11, 1], [10, 1]] },
 			            {"layout-pos" : 11, "corners" : [[11, 0], [12, 0], [12, 1], [11, 1]] },
 			            {"layout-pos" : 12, "corners" : [[12, 0], [13, 0], [13, 1], [12, 1]] },
-			            {"layout-pos" : 13, "corners" : [[13, 0], [15, 0], [15, 1], [13, 1]] },
+			            {"layout-pos" : 13, "corners" : [[13, 0], [15, 0], [15, 1], [13, 1]] }
 		            ],
 		            [
 			            {"layout-pos" : 14, "corners" : [[0, 1], [1.5, 1], [1.5, 2], [0, 2]] },
@@ -130,7 +130,7 @@ object KeyboardDimensionsInitializer {
 			            {"layout-pos" : 24, "corners" : [[10.5, 1], [11.5, 1], [11.5, 2], [10.5, 2]] },
 			            {"layout-pos" : 25, "corners" : [[11.5, 1], [12.5, 1], [12.5, 2], [11.5, 2]] },
 			            {"layout-pos" : 26, "corners" : [[12.5, 1], [13.5, 1], [13.5, 2], [12.5, 2]] },
-			            {"layout-pos" : 27, "corners" : [[13.5, 1], [15, 1], [15, 2], [13.5, 2]] },
+			            {"layout-pos" : 27, "corners" : [[13.5, 1], [15, 1], [15, 2], [13.5, 2]] }
 		            ],
 		            [
 			            {"layout-pos" : 28, "corners" : [[0, 2], [1.75, 2], [1.75, 3], [0, 3]] },
@@ -145,7 +145,7 @@ object KeyboardDimensionsInitializer {
 			            {"layout-pos" : 37, "corners" : [[9.75, 2], [10.75, 2], [10.75, 3], [9.75, 3]] },
 			            {"layout-pos" : 38, "corners" : [[10.75, 2], [11.75, 2], [11.75, 3], [10.75, 3]] },
 			            {"layout-pos" : 39, "corners" : [[11.75, 2], [12.75, 2], [12.75, 3], [11.75, 3]] },
-			            {"layout-pos" : 40, "corners" : [[12.75, 2], [15, 2], [15, 3], [12.75, 3]] },
+			            {"layout-pos" : 40, "corners" : [[12.75, 2], [15, 2], [15, 3], [12.75, 3]] }
 		            ],
 		            [
 			            {"layout-pos" : 42, "corners" : [[0, 3], [2.25, 3], [2.25, 4], [0, 4]] },
@@ -159,7 +159,7 @@ object KeyboardDimensionsInitializer {
 			            {"layout-pos" : 50, "corners" : [[9.25, 3], [10.25, 3], [10.25, 4], [9.25, 4]] },
 			            {"layout-pos" : 51, "corners" : [[10.25, 3], [11.25, 3], [11.25, 4], [10.25, 4]] },
 			            {"layout-pos" : 52, "corners" : [[11.25, 3], [12.25, 3], [12.25, 4], [11.25, 4]] },
-			            {"layout-pos" : 53, "corners" : [[12.25, 3], [15, 3], [15, 4], [12.25, 4]] },
+			            {"layout-pos" : 53, "corners" : [[12.25, 3], [15, 3], [15, 4], [12.25, 4]] }
 		            ],
 		            [
 			            {"layout-pos" : 56, "corners" : [[0, 4], [1.25, 4], [1.25, 5], [0, 5]] },
@@ -169,7 +169,7 @@ object KeyboardDimensionsInitializer {
 			            {"layout-pos" : 64, "corners" : [[10, 4], [11.25, 4], [11.25, 5], [10, 5]] },
 			            {"layout-pos" : 65, "corners" : [[11.25, 4], [12.5, 4], [12.5, 5], [11.25, 5]] },
 			            {"layout-pos" : 66, "corners" : [[12.5, 4], [13.75, 4], [13.75, 5], [12.5, 5]] },
-			            {"layout-pos" : 67, "corners" : [[13.75, 4], [15, 4], [15, 5], [13.75, 5]] },
+			            {"layout-pos" : 67, "corners" : [[13.75, 4], [15, 4], [15, 5], [13.75, 5]] }
 		            ]
 	            ]
             }""".trimIndent()
