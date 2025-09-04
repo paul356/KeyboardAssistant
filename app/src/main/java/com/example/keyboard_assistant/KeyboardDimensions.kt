@@ -61,10 +61,48 @@ object KeyboardDimensionsRepository {
     }
 
     /**
+     * Get a keyboard layout by name with fallback to default
+     * This method first tries to find the exact match, then falls back to a default layout
+     *
+     * @param keyboardName The preferred keyboard name from BLE service
+     * @param fallbackName Optional fallback keyboard name (defaults to "ninjia-keyboard-v1")
+     * @return The matching layout, fallback layout, or the first available layout
+     */
+    fun getLayoutWithFallback(keyboardName: String?, fallbackName: String = "ninjia-keyboard-v1"): KeyboardPhysicalLayout? {
+        return when {
+            // First try the exact keyboard name match
+            !keyboardName.isNullOrBlank() && layouts.containsKey(keyboardName) -> layouts[keyboardName]
+
+            // Then try the fallback name
+            layouts.containsKey(fallbackName) -> layouts[fallbackName]
+
+            // Finally, if nothing else works, return the first available layout
+            layouts.isNotEmpty() -> layouts.values.first()
+
+            // No layouts available
+            else -> null
+        }
+    }
+
+    /**
      * Get all available layouts
      */
     fun getAllLayouts(): Map<String, KeyboardPhysicalLayout> {
         return layouts.toMap()
+    }
+
+    /**
+     * Get all available layout names
+     */
+    fun getAvailableLayoutNames(): List<String> {
+        return layouts.keys.toList().sorted()
+    }
+
+    /**
+     * Check if a specific layout exists
+     */
+    fun hasLayout(name: String): Boolean {
+        return layouts.containsKey(name)
     }
 
     /**

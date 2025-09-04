@@ -628,7 +628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Get all available physical keyboard layouts
      */
     fun getAvailablePhysicalLayouts(): List<String> {
-        return KeyboardDimensionsRepository.getAllLayouts().keys.toList()
+        return KeyboardDimensionsRepository.getAvailableLayoutNames()
     }
 
     override fun onCleared() {

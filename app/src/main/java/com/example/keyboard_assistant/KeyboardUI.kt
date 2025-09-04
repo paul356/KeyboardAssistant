@@ -142,11 +142,7 @@ fun KeyboardLayoutView(
     var isScrollbarVisible by remember { mutableStateOf(false) }
 
     // Get physical layout if available from the keyboard layout's keyboardName field
-    val physicalLayout = if (!keyboardLayout.keyboardName.isNullOrBlank()) {
-        KeyboardDimensionsRepository.getLayout(keyboardLayout.keyboardName)
-    } else {
-        null
-    }
+    val physicalLayout = KeyboardDimensionsRepository.getLayoutWithFallback(keyboardLayout.keyboardName)
 
     Column(modifier = modifier) {
         // Keyboard grid with horizontal scroll
@@ -163,21 +159,8 @@ fun KeyboardLayoutView(
             val availableLayouts = KeyboardDimensionsRepository.getAllLayouts()
             android.util.Log.d("KeyboardUI", "Available layouts: ${availableLayouts.keys.joinToString()}")
 
-            // Try different fallback strategies if the selected layout isn't available
-            val actualPhysicalLayout = when {
-                // First try the specified layout
-                physicalLayout != null -> physicalLayout
-
-                // Then try the common "ninjia-keyboard-v1" layout as fallback
-                KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1") != null ->
-                    KeyboardDimensionsRepository.getLayout("ninjia-keyboard-v1")
-
-                // Finally, if there's any layout available, use the first one
-                availableLayouts.isNotEmpty() -> availableLayouts.values.first()
-
-                // No layouts available
-                else -> null
-            }
+            // Use the smart layout selection with fallback
+            val actualPhysicalLayout = physicalLayout
 
             android.util.Log.d("KeyboardUI", "Selected layout: ${actualPhysicalLayout?.name ?: "none"}")
 
