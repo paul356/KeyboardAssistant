@@ -110,7 +110,24 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             KeyboardAssistantTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                val snackbarHostState = remember { SnackbarHostState() }
+                val userMessage by viewModel.userMessage.collectAsState()
+
+                // Show snackbar when there's a user message
+                LaunchedEffect(userMessage) {
+                    userMessage?.let { message ->
+                        snackbarHostState.showSnackbar(
+                            message = message,
+                            duration = SnackbarDuration.Long
+                        )
+                        viewModel.clearUserMessage()
+                    }
+                }
+
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    snackbarHost = { SnackbarHost(snackbarHostState) }
+                ) { innerPadding ->
                     SimplifiedMainScreen(
                         viewModel = viewModel,
                         onSyncClick = {

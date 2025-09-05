@@ -92,6 +92,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedTab = MutableStateFlow(MainTab.KEYBOARD)
     val selectedTab = _selectedTab.asStateFlow()
 
+    // User notification state
+    private val _userMessage = MutableStateFlow<String?>(null)
+    val userMessage = _userMessage.asStateFlow()
+
     init {
         // Load saved sync target device
         _syncTargetDevice.value = prefs.getString("syncTargetDevice", null)
@@ -198,7 +202,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
-                        
+
                         // Process macro data if available
                         if (state.macroData.isNotEmpty()) {
                             Log.d(TAG, "Updating macro state with ${state.macroData.size} macros from BLE")
@@ -525,7 +529,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val modifiedMacrosCount = getModifiedMacrosCount()
         if (currentState.modifiedKeysCount > 0 || modifiedMacrosCount > 0) {
             Log.d(TAG, "Found ${currentState.modifiedKeysCount} modified keys and $modifiedMacrosCount modified macros")
-            
+
             // Send keyboard layout updates if there are modified keys
             if (currentState.modifiedKeysCount > 0) {
                 val layout = currentState.keyboardLayout
@@ -541,13 +545,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     bleService.sendLayoutUpdate(layoutJson)
                 }
             }
-            
+
             // Send macro updates if there are modified macros
             if (modifiedMacrosCount > 0) {
                 Log.d(TAG, "Sending macro updates to device...")
                 sendMacroUpdates()
             }
-            
+
             return
         }
 
@@ -871,6 +875,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadSavedLayoutInternal(savedLayout: SavedLayout) {
         Log.d(TAG, "Loading saved layout: ${savedLayout.name}")
 
+        // Check if the saved layout's keyboard name matches the current one
+        val currentKeyboardName = _keyboardState.value.keyboardLayout?.keyboardName
+        if (savedLayout.keyboardName != null && currentKeyboardName != null &&
+            savedLayout.keyboardName != currentKeyboardName) {
+            val message = "Cannot load layout from a different keyboard '${savedLayout.keyboardName}'. The current keyboard is '$currentKeyboardName'."
+            Log.w(TAG, message)
+            showUserMessage(message)
+            return
+        }
+
         // Set the saved layout as current
         val modifiedKeysCount = calculateModifiedKeysCount(savedLayout.keyboardLayout)
         _keyboardState.value = _keyboardState.value.copy(
@@ -1077,6 +1091,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Show a user message (for Snackbar display)
+     */
+    fun showUserMessage(message: String) {
+        _userMessage.value = message
+    }
+
+    /**
+     * Clear the current user message
+     */
+    fun clearUserMessage() {
+        _userMessage.value = null
+    }
+
+    /**
      * Update a macro's content
      */
     fun updateMacro(macroId: Int, content: String) {
@@ -1088,14 +1116,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 macro
             }
         }
-        
+
         val modifiedIds = currentState.modifiedMacroIds + macroId
-        
+
         _macroState.value = currentState.copy(
             macros = updatedMacros,
             modifiedMacroIds = modifiedIds
         )
-        
+
         Log.d(TAG, "Updated macro $macroId with content: ${content.take(50)}...")
     }
 
@@ -1114,12 +1142,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val resetMacros = currentState.macros.map { macro ->
             macro.copy(isModified = false)
         }
-        
+
         _macroState.value = currentState.copy(
             macros = resetMacros,
             modifiedMacroIds = emptySet()
         )
-        
+
         Log.d(TAG, "Reset macro modifications")
     }
 
@@ -1147,13 +1175,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isModified = false
             )
         }
-        
+
         _macroState.value = _macroState.value.copy(
             macros = updatedMacros,
             modifiedMacroIds = emptySet(),
             isLoaded = true
         )
-        
+
         Log.d(TAG, "Updated macro state with ${macroData.size} macros from BLE")
     }
 
@@ -1166,18 +1194,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.d(TAG, "No modified macros to send")
             return
         }
-        
+
         Log.d(TAG, "Sending ${modifiedMacros.size} modified macros to device...")
-        
+
         // Create a map of macro ID to content for modified macros
         val macroUpdates = modifiedMacros.associate { it.id to it.content }
-        
+
         // Send macro updates via BLE
         bleService.sendMacroUpdates(macroUpdates)
-        
+
         // Reset modifications as the sync is now handled by BLE service
         resetMacroModifications()
-        
+
         Log.d(TAG, "Macro sync completed - sent to BLE service")
     }
 }
