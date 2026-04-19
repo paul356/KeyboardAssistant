@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 panhao356@gmail.com
+// SPDX-License-Identifier: GPL-3.0-or-later
 package com.example.keyboard_assistant.ui.theme
 
 import androidx.compose.ui.graphics.Color
