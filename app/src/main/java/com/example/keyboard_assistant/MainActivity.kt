@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -114,6 +115,16 @@ class MainActivity : ComponentActivity() {
             KeyboardAssistantTheme {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val userMessage by viewModel.userMessage.collectAsState()
+                var pendingBackupFileName by remember { mutableStateOf<String?>(null) }
+                val createBackupDocumentLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("application/json")
+                ) { uri ->
+                    val fileName = pendingBackupFileName
+                    pendingBackupFileName = null
+                    if (uri != null && fileName != null) {
+                        viewModel.exportPasswordBackup(uri, fileName)
+                    }
+                }
 
                 // Show snackbar when there's a user message
                 LaunchedEffect(userMessage) {
@@ -139,6 +150,11 @@ class MainActivity : ComponentActivity() {
                         onLongPressSyncButton = {
                             Log.d(TAG, "onLongPressSyncButton triggered")
                             viewModel.showDeviceSelectionDialog()
+                        },
+                        onExportBackupClick = {
+                            val fileName = PasswordBackupExport.suggestFileName()
+                            pendingBackupFileName = fileName
+                            createBackupDocumentLauncher.launch(fileName)
                         },
                         modifier = Modifier.padding(innerPadding)
                     )
@@ -293,6 +309,7 @@ fun SimplifiedMainScreen(
     viewModel: MainViewModel,
     onSyncClick: () -> Unit,
     onLongPressSyncButton: () -> Unit,
+    onExportBackupClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val keyboardState by viewModel.keyboardState.collectAsState()
@@ -301,6 +318,8 @@ fun SimplifiedMainScreen(
     val syncTargetDevice by viewModel.syncTargetDevice.collectAsState()
     val selectedTab by viewModel.selectedTab.collectAsState()
     val macroState by viewModel.macroState.collectAsState()
+    val passwordsState by viewModel.passwordsState.collectAsState()
+    val isExportingBackup by viewModel.passwordsExporting.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -327,6 +346,11 @@ fun SimplifiedMainScreen(
                 selected = selectedTab == MainTab.MACROS,
                 onClick = { viewModel.setSelectedTab(MainTab.MACROS) },
                 text = { Text("Macros") }
+            )
+            Tab(
+                selected = selectedTab == MainTab.PASSWORDS,
+                onClick = { viewModel.setSelectedTab(MainTab.PASSWORDS) },
+                text = { Text("Passwords") }
             )
         }
 
@@ -355,6 +379,15 @@ fun SimplifiedMainScreen(
                         onMacroUpdate = { macroId, content ->
                             viewModel.updateMacro(macroId, content)
                         },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                MainTab.PASSWORDS -> {
+                    PasswordsScreen(
+                        state = passwordsState,
+                        isExporting = isExportingBackup,
+                        onRefresh = { viewModel.refreshPasswords() },
+                        onExportBackup = onExportBackupClick,
                         modifier = Modifier.fillMaxSize()
                     )
                 }

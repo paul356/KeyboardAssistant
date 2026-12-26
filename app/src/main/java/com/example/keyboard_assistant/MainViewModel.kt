@@ -6,17 +6,24 @@ import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
+import android.util.Base64 as AndroidBase64
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val TAG = "MainViewModel"
@@ -93,6 +100,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Tab selection
     private val _selectedTab = MutableStateFlow(MainTab.KEYBOARD)
     val selectedTab = _selectedTab.asStateFlow()
+
+    // Password vault backup state
+    private val _passwordsState = MutableStateFlow<PasswordsUiState>(
+        PasswordsUiState.Disconnected(BleConnectionState.Disconnected.toStatusString())
+    )
+    val passwordsState = _passwordsState.asStateFlow()
+
+    private val _passwordsExporting = MutableStateFlow(false)
+    val passwordsExporting = _passwordsExporting.asStateFlow()
+
+    private var passwordVaultJob: Job? = null
 
     // User notification state
     private val _userMessage = MutableStateFlow<String?>(null)
@@ -239,7 +257,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+
+                val passwordPhase = passwordConnectionPhase(state)
+                if (passwordPhase != PasswordConnectionPhase.CONNECTED) {
+                    cancelPasswordVaultRead()
+                }
+                _passwordsState.value = PasswordVaultStateReducer.onConnectionState(
+                    _passwordsState.value,
+                    passwordPhase,
+                    state.toStatusString()
+                )
+                if (passwordPhase == PasswordConnectionPhase.CONNECTED &&
+                    _selectedTab.value == MainTab.PASSWORDS &&
+                    _passwordsState.value === PasswordsUiState.Idle
+                ) {
+                    refreshPasswords()
+                }
             }
+        }
+    }
+
+    private fun passwordConnectionPhase(state: BleConnectionState): PasswordConnectionPhase {
+        return when (state) {
+            is BleConnectionState.Connected -> PasswordConnectionPhase.CONNECTED
+            is BleConnectionState.Scanning -> PasswordConnectionPhase.SCANNING
+            is BleConnectionState.Disconnected -> PasswordConnectionPhase.DISCONNECTED
+            is BleConnectionState.Error -> PasswordConnectionPhase.ERROR
+            else -> PasswordConnectionPhase.CONNECTING
         }
     }
 
@@ -1090,6 +1134,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun setSelectedTab(tab: MainTab) {
         _selectedTab.value = tab
+        if (tab == MainTab.PASSWORDS &&
+            _keyboardState.value.bleConnectionState is BleConnectionState.Connected &&
+            _passwordsState.value === PasswordsUiState.Idle
+        ) {
+            refreshPasswords()
+        }
+    }
+
+    // Password vault backup operations
+
+    private fun cancelPasswordVaultRead() {
+        passwordVaultJob?.cancel()
+        passwordVaultJob = null
+    }
+
+    /**
+     * Re-reads the vault index, metadata and encrypted records from the keyboard.
+     * Only valid parsed records are kept; malformed records are counted.
+     */
+    fun refreshPasswords() {
+        val connectionState = _keyboardState.value.bleConnectionState
+        if (connectionState !is BleConnectionState.Connected) {
+            _passwordsState.value = PasswordVaultStateReducer.onConnectionState(
+                _passwordsState.value,
+                passwordConnectionPhase(connectionState),
+                connectionState.toStatusString()
+            )
+            return
+        }
+        if (_passwordsState.value === PasswordsUiState.Loading) {
+            return
+        }
+        passwordVaultJob?.cancel()
+        passwordVaultJob = viewModelScope.launch {
+            _passwordsState.value = PasswordsUiState.Loading
+            val result = try {
+                bleService.readPasswordVault()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                VaultReadResult.Error("Password vault read failed: ${e.javaClass.simpleName}")
+            }
+            if (result is VaultReadResult.Cancelled) {
+                if (_keyboardState.value.bleConnectionState is BleConnectionState.Connected) {
+                    _passwordsState.value = PasswordsUiState.Error(
+                        "Password vault read was interrupted by another keyboard operation"
+                    )
+                }
+                return@launch
+            }
+            _passwordsState.value = PasswordVaultStateReducer.fromVaultResult(result)
+        }
+    }
+
+    /**
+     * Writes the currently loaded vault snapshot as JSON to the user-chosen
+     * Storage Access Framework document [uri]. Must only be called for a valid
+     * snapshot (Empty or Records); otherwise it reports an error message.
+     */
+    fun exportPasswordBackup(uri: Uri, fileName: String) {
+        val state = _passwordsState.value
+        val deviceName = (_keyboardState.value.bleConnectionState as? BleConnectionState.Connected)
+            ?.deviceName
+            ?: _syncTargetDeviceName.value
+            ?: "Unknown Device"
+        val payload = PasswordBackupExport.buildPayload(
+            state = state,
+            deviceName = deviceName,
+            exportedAt = PasswordBackupExport.exportTimestamp(),
+            base64 = Base64TextEncoder { bytes ->
+                AndroidBase64.encodeToString(bytes, AndroidBase64.NO_WRAP)
+            }
+        )
+        if (payload == null) {
+            showUserMessage("Password backup is not available")
+            return
+        }
+        if (_passwordsExporting.value) {
+            return
+        }
+        _passwordsExporting.value = true
+        viewModelScope.launch {
+            val success = try {
+                withContext(Dispatchers.IO) {
+                    val stream = getApplication<Application>().contentResolver
+                        .openOutputStream(uri, "wt")
+                        ?: throw IOException("Unable to open output stream")
+                    stream.use { output ->
+                        output.write(payload.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Password backup export failed: ${e.javaClass.simpleName}")
+                false
+            } finally {
+                _passwordsExporting.value = false
+            }
+            if (success) {
+                showUserMessage("Password backup saved: $fileName")
+            } else {
+                showUserMessage("Password backup export failed: $fileName")
+            }
+        }
     }
 
     /**

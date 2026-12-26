@@ -707,5 +707,6 @@ data class MacroState(
  */
 enum class MainTab {
     KEYBOARD,
-    MACROS
+    MACROS,
+    PASSWORDS
 }
