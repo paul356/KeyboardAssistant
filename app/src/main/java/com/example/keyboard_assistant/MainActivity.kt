@@ -324,6 +324,8 @@ fun SimplifiedMainScreen(
     val macroState by viewModel.macroState.collectAsState()
     val passwordsState by viewModel.passwordsState.collectAsState()
     val isExportingBackup by viewModel.passwordsExporting.collectAsState()
+    val passwordAdminSupported by viewModel.passwordAdminSupported.collectAsState()
+    val passwordManagementState by viewModel.passwordManagementState.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -390,8 +392,40 @@ fun SimplifiedMainScreen(
                     PasswordsScreen(
                         state = passwordsState,
                         isExporting = isExportingBackup,
+                        adminSupported = passwordAdminSupported,
+                        managementState = passwordManagementState,
                         onRefresh = { viewModel.refreshPasswords() },
                         onExportBackup = onExportBackupClick,
+                        onClearManagementFeedback = { viewModel.clearPasswordManagementFeedback() },
+                        onSetupVault = { localPassword ->
+                            viewModel.setupPasswordVault(localPassword)
+                        },
+                        onAddPassword = { newName, generate, charsetMask, genLen, manualSecret, localPassword ->
+                            viewModel.addPassword(
+                                newName = newName,
+                                generate = generate,
+                                charsetMask = charsetMask,
+                                genLen = genLen,
+                                manualSecret = manualSecret,
+                                localPassword = localPassword
+                            )
+                        },
+                        onUpdatePassword = { targetName, rename, newName, replacePassword, generate, charsetMask, genLen, manualSecret, localPassword ->
+                            viewModel.updatePassword(
+                                targetName = targetName,
+                                rename = rename,
+                                newName = newName,
+                                replacePassword = replacePassword,
+                                generate = generate,
+                                charsetMask = charsetMask,
+                                genLen = genLen,
+                                manualSecret = manualSecret,
+                                localPassword = localPassword
+                            )
+                        },
+                        onDeletePassword = { targetName, localPassword ->
+                            viewModel.deletePassword(targetName, localPassword)
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

@@ -110,8 +110,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _passwordsExporting = MutableStateFlow(false)
     val passwordsExporting = _passwordsExporting.asStateFlow()
 
+    private val _passwordAdminSupported = MutableStateFlow(false)
+    val passwordAdminSupported = _passwordAdminSupported.asStateFlow()
+
+    private val _passwordManagementState = MutableStateFlow(PasswordManagementUiState())
+    val passwordManagementState = _passwordManagementState.asStateFlow()
+
     private var passwordVaultJob: Job? = null
     private var passwordVaultGeneration = 0
+    private var passwordAdminJob: Job? = null
+    private var passwordAdminGeneration = 0
+    private var activePasswordAdminRequest: PasswordAdminRequest? = null
 
     // User notification state
     private val _userMessage = MutableStateFlow<String?>(null)
@@ -262,6 +271,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val passwordPhase = passwordConnectionPhase(state)
                 if (passwordPhase != PasswordConnectionPhase.CONNECTED) {
                     cancelPasswordVaultRead()
+                    cancelPasswordAdminOperation()
+                    _passwordAdminSupported.value = false
+                } else {
+                    _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
                 }
                 _passwordsState.value = PasswordVaultStateReducer.onConnectionState(
                     _passwordsState.value,
@@ -684,6 +697,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         cancelPasswordVaultRead()
+        cancelPasswordAdminOperation()
         super.onCleared()
         bleService.disconnect()
     }
@@ -1156,11 +1170,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bleService.cancelPasswordVaultRead()
     }
 
+    private fun cancelPasswordAdminOperation() {
+        val job = passwordAdminJob
+        passwordAdminJob = null
+        passwordAdminGeneration++
+        activePasswordAdminRequest?.clearSecrets()
+        activePasswordAdminRequest = null
+        job?.cancel()
+        bleService.cancelPasswordAdminOperation()
+        _passwordManagementState.value =
+            PasswordManagementReducer.onDisconnected(_passwordManagementState.value)
+    }
+
     /**
      * Re-reads the vault index, metadata and encrypted records from the keyboard.
      * Only valid parsed records are kept; malformed records are counted.
      */
     fun refreshPasswords() {
+        if (_passwordManagementState.value.busy) {
+            return
+        }
         val connectionState = _keyboardState.value.bleConnectionState
         if (connectionState !is BleConnectionState.Connected) {
             _passwordsState.value = PasswordVaultStateReducer.onConnectionState(
@@ -1196,7 +1225,345 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _passwordsState.value = PasswordVaultStateReducer.fromVaultResult(result)
+            if (result is VaultReadResult.Unsupported) {
+                _passwordAdminSupported.value = false
+            } else {
+                _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
+            }
+            if (result !is VaultReadResult.Error && result !is VaultReadResult.Cancelled) {
+                _passwordManagementState.value =
+                    PasswordManagementReducer.onRefreshCompleted(_passwordManagementState.value)
+            }
         }
+    }
+
+    // Password vault management operations (name-keyed E104/E105)
+
+    fun clearPasswordManagementFeedback() {
+        _passwordManagementState.value =
+            PasswordManagementReducer.clearFeedback(_passwordManagementState.value)
+    }
+
+    private fun currentVaultRecords(): List<VaultRecord>? {
+        return when (val state = _passwordsState.value) {
+            is PasswordsUiState.Empty -> emptyList()
+            is PasswordsUiState.Records -> state.records
+            else -> null
+        }
+    }
+
+    private fun rejectIfAdminUnavailable(opcode: Int): Boolean {
+        val current = _passwordManagementState.value
+        if (current.busy) {
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = current,
+                opcode = opcode,
+                message = PasswordAdminMessages.describe(PasswordAdminStatus.BUSY, 0),
+                status = PasswordAdminStatus.BUSY
+            )
+            return true
+        }
+        if (_keyboardState.value.bleConnectionState !is BleConnectionState.Connected) {
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = current,
+                opcode = opcode,
+                message = "Keyboard is not connected"
+            )
+            return true
+        }
+        val supported = bleService.isPasswordAdminSupported()
+        _passwordAdminSupported.value = supported
+        if (!supported) {
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = current,
+                opcode = opcode,
+                message = "Firmware does not support password vault management"
+            )
+            return true
+        }
+        return false
+    }
+
+    private fun reportPasswordAdminValidation(
+        opcode: Int,
+        error: PasswordAdminValidationError
+    ) {
+        _passwordManagementState.value = PasswordManagementReducer.onValidationError(
+            _passwordManagementState.value,
+            opcode,
+            error
+        )
+    }
+
+    fun setupPasswordVault(localPassword: String) {
+        val opcode = PasswordAdminOpcodes.SETUP
+        if (rejectIfAdminUnavailable(opcode)) return
+        if (_passwordsState.value !is PasswordsUiState.Uninitialized) {
+            val message = if (_passwordsState.value is PasswordsUiState.Empty ||
+                _passwordsState.value is PasswordsUiState.Records
+            ) {
+                PasswordAdminMessages.describe(PasswordAdminStatus.ALREADY_INITIALIZED)
+            } else {
+                "Password vault cannot be set up right now"
+            }
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = _passwordManagementState.value,
+                opcode = opcode,
+                message = message
+            )
+            return
+        }
+        val localBytes = PasswordSecretRules.toAsciiBytes(localPassword)
+        if (localBytes == null) {
+            reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_LOCAL_PASSWORD)
+            return
+        }
+        launchPasswordAdmin(opcode, PasswordAdminRequest.setup(localBytes))
+    }
+
+    fun addPassword(
+        newName: String,
+        generate: Boolean,
+        charsetMask: Int,
+        genLen: Int,
+        manualSecret: String,
+        localPassword: String
+    ) {
+        val opcode = PasswordAdminOpcodes.ADD
+        if (rejectIfAdminUnavailable(opcode)) return
+        val records = currentVaultRecords()
+        if (records == null) {
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = _passwordManagementState.value,
+                opcode = opcode,
+                message = PasswordAdminMessages.describe(PasswordAdminStatus.NOT_INITIALIZED)
+            )
+            return
+        }
+        PasswordManagementValidation.addNameError(newName, records)?.let {
+            reportPasswordAdminValidation(opcode, it)
+            return
+        }
+        val localBytes = PasswordSecretRules.toAsciiBytes(localPassword)
+        if (localBytes == null) {
+            reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_LOCAL_PASSWORD)
+            return
+        }
+        if (generate) {
+            if (!PasswordCharsetBits.isValidMask(charsetMask)) {
+                localBytes.fill(0)
+                reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_CHARSET_MASK)
+                return
+            }
+            if (!PasswordGenerationRules.isValidLength(genLen)) {
+                localBytes.fill(0)
+                reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_GENERATION_LENGTH)
+                return
+            }
+            launchPasswordAdmin(
+                opcode,
+                PasswordAdminRequest.addGenerate(localBytes, newName, charsetMask, genLen)
+            )
+        } else {
+            val secretBytes = PasswordSecretRules.toAsciiBytes(manualSecret)
+            if (secretBytes == null) {
+                localBytes.fill(0)
+                reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_SECRET)
+                return
+            }
+            launchPasswordAdmin(
+                opcode,
+                PasswordAdminRequest.addManual(localBytes, newName, secretBytes)
+            )
+        }
+    }
+
+    fun updatePassword(
+        targetName: String,
+        rename: Boolean,
+        newName: String,
+        replacePassword: Boolean,
+        generate: Boolean,
+        charsetMask: Int,
+        genLen: Int,
+        manualSecret: String,
+        localPassword: String
+    ) {
+        val opcode = PasswordAdminOpcodes.UPDATE
+        if (rejectIfAdminUnavailable(opcode)) return
+        val records = currentVaultRecords()
+        if (records == null) {
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = _passwordManagementState.value,
+                opcode = opcode,
+                message = PasswordAdminMessages.describe(PasswordAdminStatus.NOT_INITIALIZED)
+            )
+            return
+        }
+        PasswordManagementValidation.targetNameError(targetName, records)?.let {
+            reportPasswordAdminValidation(opcode, it)
+            return
+        }
+        if (!rename && !replacePassword) {
+            reportPasswordAdminValidation(opcode, PasswordAdminValidationError.NOTHING_TO_UPDATE)
+            return
+        }
+        if (rename) {
+            PasswordManagementValidation.renameNameError(newName, targetName, records)?.let {
+                reportPasswordAdminValidation(opcode, it)
+                return
+            }
+        }
+        val localBytes = PasswordSecretRules.toAsciiBytes(localPassword)
+        if (localBytes == null) {
+            reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_LOCAL_PASSWORD)
+            return
+        }
+        var secretBytes = ByteArray(0)
+        var mode = PasswordAdminLimits.MODE_GENERATE
+        var mask = 0
+        var length = 0
+        if (replacePassword) {
+            if (generate) {
+                if (!PasswordCharsetBits.isValidMask(charsetMask)) {
+                    localBytes.fill(0)
+                    reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_CHARSET_MASK)
+                    return
+                }
+                if (!PasswordGenerationRules.isValidLength(genLen)) {
+                    localBytes.fill(0)
+                    reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_GENERATION_LENGTH)
+                    return
+                }
+                mask = charsetMask
+                length = genLen
+            } else {
+                mode = PasswordAdminLimits.MODE_MANUAL
+                val bytes = PasswordSecretRules.toAsciiBytes(manualSecret)
+                if (bytes == null) {
+                    localBytes.fill(0)
+                    reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_SECRET)
+                    return
+                }
+                secretBytes = bytes
+            }
+        }
+        val flags = (if (rename) PasswordAdminFlags.RENAME else 0) or
+            (if (replacePassword) PasswordAdminFlags.REPLACE_PASSWORD else 0)
+        val request = PasswordAdminRequest(
+            opcode = opcode,
+            flags = flags,
+            mode = mode,
+            charsetMask = mask,
+            genLen = length,
+            localPassword = localBytes,
+            targetName = targetName,
+            newName = if (rename) newName else "",
+            secret = secretBytes
+        )
+        launchPasswordAdmin(opcode, request)
+    }
+
+    fun deletePassword(targetName: String, localPassword: String) {
+        val opcode = PasswordAdminOpcodes.DELETE
+        if (rejectIfAdminUnavailable(opcode)) return
+        val records = currentVaultRecords()
+        if (records == null) {
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = _passwordManagementState.value,
+                opcode = opcode,
+                message = PasswordAdminMessages.describe(PasswordAdminStatus.NOT_INITIALIZED)
+            )
+            return
+        }
+        PasswordManagementValidation.targetNameError(targetName, records)?.let {
+            reportPasswordAdminValidation(opcode, it)
+            return
+        }
+        val localBytes = PasswordSecretRules.toAsciiBytes(localPassword)
+        if (localBytes == null) {
+            reportPasswordAdminValidation(opcode, PasswordAdminValidationError.INVALID_LOCAL_PASSWORD)
+            return
+        }
+        launchPasswordAdmin(opcode, PasswordAdminRequest.delete(localBytes, targetName))
+    }
+
+    private fun launchPasswordAdmin(opcode: Int, request: PasswordAdminRequest) {
+        val current = _passwordManagementState.value
+        if (current.busy) {
+            request.clearSecrets()
+            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
+                current = current,
+                opcode = opcode,
+                message = PasswordAdminMessages.describe(PasswordAdminStatus.BUSY, 0),
+                status = PasswordAdminStatus.BUSY
+            )
+            return
+        }
+        val generation = ++passwordAdminGeneration
+        activePasswordAdminRequest = request
+        _passwordManagementState.value = PasswordManagementReducer.onStart(current, opcode)
+        passwordAdminJob = viewModelScope.launch {
+            val outcome = try {
+                bleService.executePasswordAdmin(request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                PasswordAdminOutcome.TransportError(
+                    message = "Password operation failed: ${e.javaClass.simpleName}. " +
+                        "Refresh the vault before retrying.",
+                    requiresRefresh = true
+                )
+            } finally {
+                request.clearSecrets()
+                if (activePasswordAdminRequest === request) {
+                    activePasswordAdminRequest = null
+                }
+            }
+            if (generation != passwordAdminGeneration) {
+                return@launch
+            }
+            handlePasswordAdminOutcome(opcode, outcome, generation)
+        }
+    }
+
+    private suspend fun handlePasswordAdminOutcome(
+        opcode: Int,
+        outcome: PasswordAdminOutcome,
+        generation: Int
+    ) {
+        var reloadedOk = true
+        val requiresReload = outcome is PasswordAdminOutcome.Completed &&
+            PasswordManagementPolicy.requiresReload(opcode, outcome.result.status)
+        if (requiresReload) {
+            val result = try {
+                bleService.readPasswordVault()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                VaultReadResult.Error("Password vault read failed: ${e.javaClass.simpleName}")
+            }
+            if (generation != passwordAdminGeneration) return
+            val reloadedState = PasswordVaultStateReducer.fromVaultResult(result)
+            _passwordsState.value = PasswordManagementFlow.nextVaultState(
+                current = _passwordsState.value,
+                opcode = opcode,
+                outcome = outcome,
+                reloadedState = reloadedState
+            )
+            _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
+            reloadedOk = result is VaultReadResult.Uninitialized ||
+                result is VaultReadResult.Empty ||
+                result is VaultReadResult.Records
+        }
+        if (generation != passwordAdminGeneration) return
+        _passwordManagementState.value = PasswordManagementReducer.onOutcome(
+            current = _passwordManagementState.value,
+            opcode = opcode,
+            outcome = outcome,
+            reloadedOk = reloadedOk
+        )
+        passwordAdminJob = null
     }
 
     /**
@@ -1205,6 +1572,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * snapshot (Empty or Records); otherwise it reports an error message.
      */
     fun exportPasswordBackup(uri: Uri, fileName: String) {
+        if (_passwordManagementState.value.busy) {
+            showUserMessage("Password operation in progress")
+            return
+        }
+        if (_passwordManagementState.value.requiresRefresh) {
+            showUserMessage("Refresh the password vault before exporting")
+            return
+        }
         val state = _passwordsState.value
         val deviceName = (_keyboardState.value.bleConnectionState as? BleConnectionState.Connected)
             ?.deviceName

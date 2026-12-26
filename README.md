@@ -11,26 +11,73 @@ Changes are synced back to the keyboard over BLE.
 - View and edit key mappings across multiple layers
 - Manage macros
 - Persist layout changes to the keyboard via BLE GATT
-- Passwords tab for viewing encrypted vault metadata and backing up the encrypted vault
+- Passwords tab for listing/exporting the encrypted vault and managing records by name
 
-## Passwords tab and encrypted vault backup
+## Passwords tab: encrypted vault management and backup
 
-The Passwords tab is read-only. It reads the keyboard's encrypted password vault
-through the optional BLE characteristics `0xE103` (13-byte index bitmask),
-`0xE102` (4-byte select/seek) and `0xE101` (chunked backup data) on the `0x181C`
-service, then shows:
+The Passwords tab reads the keyboard's encrypted password vault through the
+optional BLE characteristics on the `0x181C` service and, when the firmware
+supports it, manages records keyed by their plaintext name:
 
-- vault status (not initialized, empty, number of records, or firmware unsupported);
-- each valid record as `ID xx`, its plaintext metadata name, and encrypted record size;
-- a Refresh action and an Export backup action.
+- Backup/list characteristics: `0xE103` (13-byte index bitmask), `0xE102`
+  (4-byte select/seek) and `0xE101` (chunked encrypted backup data, read-only).
+- Management characteristics: `0xE104` (`PASSWORD_ADMIN_COMMAND`, write-only,
+  encrypted; one frame per write) and `0xE105` (`PASSWORD_ADMIN_RESULT`,
+  read-only, encrypted; 8-byte result). Management is optional and independent
+  of backup: firmware with only `0xE101`–`0xE103` still lists records and exports
+  backups, while management actions are disabled with an explanation.
 
-The app never displays or asks for the local password, never displays or decrypts
-plaintext passwords, and never modifies the vault. Records with malformed or
-unsupported blobs are skipped and counted in the status.
+The page shows vault status (disconnected/scanning, loading, firmware unsupported,
+uninitialized, empty, records, busy/lockout/error) and Refresh, Add Password,
+Export Backup, plus per-record View details, Edit and Delete. Each record is
+listed by its plaintext name and encrypted record size; details show the name,
+encrypted sizes and record format metadata. The App never decrypts records and
+never fetches, displays, logs or stores existing plaintext passwords.
+
+### Name-keyed records
+
+Records are addressed by their plaintext name at every layer, never by a storage
+ID. Names are trimmed of leading/trailing ASCII spaces, must be 1–15 printable
+ASCII bytes (internal spaces allowed), and are compared ASCII
+case-insensitively for uniqueness while preserving display case. The name
+`meta` is reserved in every case/space variant. Duplicate Add or rename results
+are rejected without modifying the vault, and the App does not silently pick
+between duplicate legacy rows. The storage `id` remains only raw metadata inside
+backup export JSON, not an App action key.
+
+### Setup, Add, Edit and Delete
+
+- **Setup** (uninitialized vault only): masked local-password entry with
+  confirmation (8–64 printable ASCII characters without spaces). The local
+  password is sent once in the encrypted `SETUP` command and is not stored by
+  the App. An `ALREADY_INITIALIZED` result refreshes the vault state.
+- **Add Password**: name, Generate or Manual mode, four character-set checkboxes
+  (`Uppercase (A-Z)`, `Lowercase (a-z)`, `Digits (0-9)`, `Symbols (!@#$...)`,
+  all checked by default and the last one cannot be cleared), generated length
+  8–64 (default 16), or a manual password (8–64 printable ASCII, no spaces),
+  plus the local password for authorization.
+- **Edit**: rename and/or replace the password. The existing password is never
+  fetched or shown; rename-only re-encryption happens on the keyboard. Duplicate
+  names are rejected; renaming to the record's own canonical name is allowed.
+- **Delete**: confirmation shows the target plaintext name and asks for the
+  masked local password.
+
+`0xE104` commands are `SETUP`, `ADD`, `UPDATE`, `DELETE` with
+`version=1`, opcode echo, flags/mode/charset mask/generated length and trimmed
+name/secret lengths in a 10-byte header (max 168-byte frame). `ADD`/`UPDATE`
+generation requires a nonzero character-set mask and length 8–64; manual mode
+requires an 8–64 no-space printable password. `UPDATE` flags select rename
+(bit 0) and/or replace password (bit 1). Results (`0xE105`) carry a status code
+(OK, INVALID_ARG, BAD_AUTH, LOCKED with remaining seconds, NOT_FOUND, FULL,
+NOT_INITIALIZED, ALREADY_INITIALIZED, BUSY, INTERNAL, DUPLICATE_NAME,
+RESERVED_NAME). Commands are serialized, writes are a single attempt and are
+never automatically retried; an unknown/timeout outcome requires Refresh before
+retrying. Failed authentication uses the keyboard's shared lockout and shows
+the remaining lockout seconds.
 
 ### Backup export
 
-**Export backup** opens the Android Storage Access Framework document picker so
+**Export Backup** opens the Android Storage Access Framework document picker so
 you choose the destination file (suggested name
 `esp32-keyboard-password-backup-YYYYMMDD-HHmmss.json`). The exported UTF-8 JSON
 contains the exact 84-byte vault metadata blob and each valid record's encrypted
@@ -57,22 +104,33 @@ fields, Base64-encoded:
 ```
 
 The backup file contains encrypted records and plaintext record names. It does
-not contain plaintext passwords or the local password. An initialized vault with
-no records can still be exported (metadata only, empty `records` list).
-Restoring/importing backups is not supported yet.
+not contain plaintext passwords or the local password, and `id` is only raw
+storage metadata. An initialized vault with no records can still be exported
+(metadata only, empty `records` list). Restoring/importing backups is not
+supported.
 
 ### Firmware requirement
 
-The Passwords tab requires backup-aware keyboard firmware that exposes the
-`0xE101`–`0xE103` characteristics. On older firmware the page shows that firmware
-does not support password backup, while the Keyboard and Macros tabs continue to
-work normally.
+The Passwords tab requires backup-aware firmware exposing `0xE101`–`0xE103`.
+Managing the vault (setup/add/edit/delete) additionally requires firmware
+exposing `0xE104`/`0xE105` and handling the authenticated name-keyed management
+commands. On older firmware the page shows firmware unsupported while the
+Keyboard and Macros tabs continue to work normally.
+
+### Security boundaries
+
+The App does not derive or decrypt keys, does not read or reveal plaintext
+passwords, and does not store local passwords or manual secrets. Transient
+password fields are masked/cleared after send or cancel, and command/frame byte
+arrays are zeroed after use. There is no input/typing-to-host action and no
+keyboard Report Target switching in the App; on-device Input Password remains a
+keyboard-only feature. No new permissions or storage are added.
 
 ## Requirements
 
 - Android device with Bluetooth LE support
 - A compatible BLE keyboard firmware
-- Backup-aware firmware on the keyboard for the Passwords tab (optional)
+- Backup-aware firmware for the Passwords tab; management-aware firmware for vault setup/add/edit/delete (optional)
 
 ## License
 

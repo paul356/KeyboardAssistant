@@ -49,10 +49,12 @@ class BleService(private val context: Context) {
     private val macroOffsetUuid = UUID.fromString("0000e003-0000-1000-8000-00805f9b34fb")   // Macro offset characteristic (write-only)
     private val macroUpdateUuid = UUID.fromString("0000e004-0000-1000-8000-00805f9b34fb")   // Macro update characteristic (write-only)
 
-    // Password backup characteristic UUIDs (same 0x181C service, all optional)
+    // Password vault characteristic UUIDs (same 0x181C service, all optional)
     private val passwordDataUuid = UUID.fromString("0000e101-0000-1000-8000-00805f9b34fb")   // Encrypted backup data (read-only)
     private val passwordSelectUuid = UUID.fromString("0000e102-0000-1000-8000-00805f9b34fb") // Backup select/seek (write-only)
     private val passwordIndexUuid = UUID.fromString("0000e103-0000-1000-8000-00805f9b34fb")  // Backup index bitmask (read-only)
+    private val passwordAdminCommandUuid = UUID.fromString("0000e104-0000-1000-8000-00805f9b34fb") // Admin command (write-only, encrypted)
+    private val passwordAdminResultUuid = UUID.fromString("0000e105-0000-1000-8000-00805f9b34fb")  // Admin result (read-only, encrypted)
 
     // Single connection state flow
     private val _connectionState = MutableStateFlow<BleConnectionState>(BleConnectionState.Disconnected)
@@ -126,7 +128,8 @@ class BleService(private val context: Context) {
     private var inFlightPasswordOperation: InFlightPasswordOperation? = null
     private var nextPasswordOperationId = 0L
     private var passwordOperationCancelled = false
-    private val passwordReadMutex = Mutex()
+    private val passwordProtocolMutex = Mutex()
+    private var negotiatedMtu = PasswordAdminMtu.MIN_MTU
 
     // Constants - Optimized for faster response
     private val READ_TIMEOUT_MS = 5000L  // Reduced from 15000ms to 5000ms
@@ -552,6 +555,7 @@ class BleService(private val context: Context) {
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     Log.d(TAG, "Device disconnected: $deviceAddress")
                     cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
+                    negotiatedMtu = PasswordAdminMtu.MIN_MTU
                     _connectionState.value = BleConnectionState.Disconnected
                     isBonding = false
 
@@ -561,6 +565,7 @@ class BleService(private val context: Context) {
             } else {
                 Log.e(TAG, "Connection state change failed: status=$status, newState=$newState, address=$deviceAddress")
                 cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
+                negotiatedMtu = PasswordAdminMtu.MIN_MTU
                 gatt.close()
                 _connectionState.value = BleConnectionState.Error("Connection error: $status")
             }
@@ -569,9 +574,11 @@ class BleService(private val context: Context) {
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "MTU change failed: status=$status")
+                negotiatedMtu = PasswordAdminMtu.MIN_MTU
                 _connectionState.value = BleConnectionState.Error("MTU change failed: $status")
                 return
             }
+            negotiatedMtu = mtu
 
             val deviceAddress = gatt.device.address
             val deviceName = getCurrentDeviceName()
@@ -642,7 +649,7 @@ class BleService(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (isPasswordBackupCharacteristic(characteristic.uuid)) {
+            if (isPasswordProtocolReadCharacteristic(characteristic.uuid)) {
                 @Suppress("DEPRECATION")
                 val value = if (status == BluetoothGatt.GATT_SUCCESS) {
                     characteristic.value ?: ByteArray(0)
@@ -670,7 +677,7 @@ class BleService(private val context: Context) {
             value: ByteArray,
             status: Int
         ) {
-            if (isPasswordBackupCharacteristic(characteristic.uuid)) {
+            if (isPasswordProtocolReadCharacteristic(characteristic.uuid)) {
                 handlePasswordReadResult(gatt, characteristic, value, status)
                 return
             }
@@ -772,7 +779,7 @@ class BleService(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (characteristic.uuid == passwordSelectUuid) {
+            if (isPasswordProtocolWriteCharacteristic(characteristic.uuid)) {
                 handlePasswordWriteResult(gatt, characteristic, status)
                 return
             }
@@ -1683,7 +1690,7 @@ class BleService(private val context: Context) {
      * select writes are issued. Never decrypts any blob.
      */
     suspend fun readPasswordVault(): VaultReadResult {
-        return passwordReadMutex.withLock {
+        return passwordProtocolMutex.withLock {
             synchronized(passwordLock) { passwordOperationCancelled = false }
             PasswordBackupClient(
                 transport = GattPasswordBackupTransport(),
@@ -1696,8 +1703,43 @@ class BleService(private val context: Context) {
         cancelPendingPasswordOperation("Password vault read cancelled")
     }
 
-    private fun isPasswordBackupCharacteristic(uuid: UUID): Boolean {
-        return uuid == passwordIndexUuid || uuid == passwordDataUuid
+    fun cancelPasswordAdminOperation() {
+        cancelPendingPasswordOperation("Password operation cancelled")
+    }
+
+    /**
+     * Management characteristics are optional and independent of the backup
+     * characteristics: a backup-only firmware keeps list/details/export working
+     * while management is reported unsupported.
+     */
+    fun isPasswordAdminSupported(): Boolean {
+        val gatt = bluetoothGatt ?: return false
+        if (_connectionState.value !is BleConnectionState.Connected) return false
+        val service = gatt.getService(serviceUuid) ?: return false
+        return service.getCharacteristic(passwordAdminCommandUuid) != null &&
+            service.getCharacteristic(passwordAdminResultUuid) != null
+    }
+
+    /**
+     * Executes one name-keyed administration command on E104/E105. Shares the
+     * protocol mutex and the single in-flight GATT ownership with backup reads
+     * so layout/macro operations and password operations never overlap.
+     */
+    suspend fun executePasswordAdmin(request: PasswordAdminRequest): PasswordAdminOutcome {
+        return passwordProtocolMutex.withLock {
+            synchronized(passwordLock) { passwordOperationCancelled = false }
+            PasswordAdminClient(GattPasswordAdminTransport()).execute(request)
+        }
+    }
+
+    private fun isPasswordProtocolReadCharacteristic(uuid: UUID): Boolean {
+        return uuid == passwordIndexUuid ||
+            uuid == passwordDataUuid ||
+            uuid == passwordAdminResultUuid
+    }
+
+    private fun isPasswordProtocolWriteCharacteristic(uuid: UUID): Boolean {
+        return uuid == passwordSelectUuid || uuid == passwordAdminCommandUuid
     }
 
     /**
@@ -1823,6 +1865,98 @@ class BleService(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    private inner class GattPasswordAdminTransport : PasswordAdminTransport {
+        override suspend fun writeCommand(frame: ByteArray) {
+            val gatt = requirePasswordAdminGatt()
+            val characteristics = requirePasswordAdminCharacteristics(gatt)
+            if (!PasswordAdminMtu.canWrite(frame.size, negotiatedMtu)) {
+                throw PasswordAdminException.MtuTooSmall(
+                    "Bluetooth MTU $negotiatedMtu is too small for the ${frame.size}-byte " +
+                        "password command (needs MTU ${PasswordAdminMtu.requiredMtu(frame.size)})"
+                )
+            }
+            try {
+                performPasswordGattOperation(
+                    description = "admin command write",
+                    characteristicUuid = passwordAdminCommandUuid,
+                    isWrite = true
+                ) { currentGatt ->
+                    writeCharacteristicCompat(currentGatt, characteristics.command, frame)
+                }
+            } catch (e: PasswordBackupException) {
+                throw mapAdminException(e)
+            }
+        }
+
+        override suspend fun readResult(): ByteArray {
+            val gatt = requirePasswordAdminGatt()
+            val characteristics = requirePasswordAdminCharacteristics(gatt)
+            return try {
+                performPasswordGattOperation(
+                    description = "admin result read",
+                    characteristicUuid = passwordAdminResultUuid,
+                    isWrite = false
+                ) { currentGatt ->
+                    currentGatt.readCharacteristic(characteristics.result)
+                }
+            } catch (e: PasswordBackupException) {
+                throw mapAdminException(e)
+            }
+        }
+
+        private fun mapAdminException(e: PasswordBackupException): PasswordAdminException {
+            return when (e) {
+                is PasswordBackupException.Unsupported -> PasswordAdminException.Unsupported()
+                is PasswordBackupException.Disconnected -> PasswordAdminException.Disconnected(
+                    e.message ?: "Keyboard is not connected"
+                )
+                is PasswordBackupException.Cancelled -> PasswordAdminException.Cancelled(
+                    e.message ?: "Password operation cancelled"
+                )
+                is PasswordBackupException.Timeout -> PasswordAdminException.Timeout(
+                    e.message ?: "Password command timed out"
+                )
+                is PasswordBackupException.TransportFailure -> PasswordAdminException.TransportFailure(
+                    message = e.message ?: "Bluetooth operation failed",
+                    status = e.status
+                )
+                is PasswordBackupException.MalformedData -> PasswordAdminException.TransportFailure(
+                    message = e.message ?: "Malformed Bluetooth response"
+                )
+                is PasswordBackupException.OversizedBlob -> PasswordAdminException.TransportFailure(
+                    message = e.message ?: "Bluetooth response too large"
+                )
+            }
+        }
+    }
+
+    private class PasswordAdminCharacteristics(
+        val command: BluetoothGattCharacteristic,
+        val result: BluetoothGattCharacteristic
+    )
+
+    private fun requirePasswordAdminGatt(): BluetoothGatt {
+        if (!hasRequiredPermissions()) {
+            throw PasswordAdminException.TransportFailure(
+                message = "Missing Bluetooth permission"
+            )
+        }
+        val gatt = bluetoothGatt ?: throw PasswordAdminException.Disconnected()
+        if (_connectionState.value !is BleConnectionState.Connected) {
+            throw PasswordAdminException.Disconnected()
+        }
+        return gatt
+    }
+
+    private fun requirePasswordAdminCharacteristics(gatt: BluetoothGatt): PasswordAdminCharacteristics {
+        val service = gatt.getService(serviceUuid) ?: throw PasswordAdminException.Unsupported()
+        val command = service.getCharacteristic(passwordAdminCommandUuid)
+            ?: throw PasswordAdminException.Unsupported()
+        val result = service.getCharacteristic(passwordAdminResultUuid)
+            ?: throw PasswordAdminException.Unsupported()
+        return PasswordAdminCharacteristics(command, result)
+    }
+
     private inner class GattPasswordBackupTransport : PasswordBackupTransport {
         override suspend fun readIndex(): ByteArray {
             val gatt = requirePasswordBackupGatt()
@@ -2090,6 +2224,7 @@ class BleService(private val context: Context) {
         Log.d(TAG, "Clearing all operation state variables")
 
         cancelPendingPasswordOperation("Disconnected", clearInFlight = true)
+        negotiatedMtu = PasswordAdminMtu.MIN_MTU
 
         // Remove any pending handler callbacks
         handler.removeCallbacksAndMessages(null)
