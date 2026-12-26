@@ -100,6 +100,21 @@ class BleService(private val context: Context) {
         val continuation: CancellableContinuation<ByteArray>
     )
 
+    /**
+     * Android GATT callbacks do not carry an operation id, only the
+     * characteristic and status. An issued operation therefore stays tracked
+     * here until its matching callback arrives (or the connection is reset),
+     * and no new backup GATT operation may be issued while it is in flight.
+     * This prevents a late callback from a timed-out/cancelled attempt from
+     * completing a newer attempt on the same characteristic.
+     */
+    private class InFlightPasswordOperation(
+        val id: Long,
+        val uuid: UUID,
+        val isWrite: Boolean,
+        val gatt: BluetoothGatt
+    )
+
     private class PasswordBackupCharacteristics(
         val index: BluetoothGattCharacteristic,
         val select: BluetoothGattCharacteristic,
@@ -108,6 +123,7 @@ class BleService(private val context: Context) {
 
     private val passwordLock = Any()
     private var pendingPasswordOperation: PendingPasswordOperation? = null
+    private var inFlightPasswordOperation: InFlightPasswordOperation? = null
     private var nextPasswordOperationId = 0L
     private var passwordOperationCancelled = false
     private val passwordReadMutex = Mutex()
@@ -118,6 +134,7 @@ class BleService(private val context: Context) {
     private val BOND_TIMEOUT_MS = 10000L // Reduced from 20000ms to 10000ms
     private val MAX_READ_RETRIES = 2     // Reduced from 3 to 2
     private val PASSWORD_BACKUP_IDLE_TIMEOUT_MS = 10000L
+    private val PASSWORD_BACKUP_DRAIN_TIMEOUT_MS = 5000L
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -534,7 +551,7 @@ class BleService(private val context: Context) {
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     Log.d(TAG, "Device disconnected: $deviceAddress")
-                    cancelPendingPasswordOperation("Connection lost")
+                    cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
                     _connectionState.value = BleConnectionState.Disconnected
                     isBonding = false
 
@@ -543,7 +560,7 @@ class BleService(private val context: Context) {
                 }
             } else {
                 Log.e(TAG, "Connection state change failed: status=$status, newState=$newState, address=$deviceAddress")
-                cancelPendingPasswordOperation("Connection lost")
+                cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
                 gatt.close()
                 _connectionState.value = BleConnectionState.Error("Connection error: $status")
             }
@@ -574,7 +591,7 @@ class BleService(private val context: Context) {
                 val targetService = gatt.getService(serviceUuid)
                 if (targetService != null) {
                     // Layout/macro reads take priority over any password backup read.
-                    cancelPendingPasswordOperation("Keyboard sync started")
+                    cancelPendingPasswordOperation("Keyboard sync started", clearInFlight = true)
 
                     // Check characteristics
                     val layoutCharacteristic = targetService.getCharacteristic(layoutUuid)
@@ -632,7 +649,7 @@ class BleService(private val context: Context) {
                 } else {
                     ByteArray(0)
                 }
-                handlePasswordReadResult(characteristic, value, status)
+                handlePasswordReadResult(gatt, characteristic, value, status)
                 return
             }
             // Call the common handler method with an empty byte array if the operation failed
@@ -654,7 +671,7 @@ class BleService(private val context: Context) {
             status: Int
         ) {
             if (isPasswordBackupCharacteristic(characteristic.uuid)) {
-                handlePasswordReadResult(characteristic, value, status)
+                handlePasswordReadResult(gatt, characteristic, value, status)
                 return
             }
             if (status == BluetoothGatt.GATT_SUCCESS) {
@@ -756,7 +773,7 @@ class BleService(private val context: Context) {
             status: Int
         ) {
             if (characteristic.uuid == passwordSelectUuid) {
-                handlePasswordWriteResult(characteristic, status)
+                handlePasswordWriteResult(gatt, characteristic, status)
                 return
             }
             val deviceAddress = gatt.device.address
@@ -1683,11 +1700,21 @@ class BleService(private val context: Context) {
         return uuid == passwordIndexUuid || uuid == passwordDataUuid
     }
 
-    private fun cancelPendingPasswordOperation(message: String) {
+    /**
+     * Cancels the pending continuation. A GATT operation that has already been
+     * issued to the stack stays marked in-flight until its callback arrives,
+     * because Android callbacks carry no operation id; clearing it early could
+     * let a stale callback complete a newer attempt on the same UUID. Only
+     * disconnect/connection-reset paths pass [clearInFlight] = true.
+     */
+    private fun cancelPendingPasswordOperation(message: String, clearInFlight: Boolean = false) {
         val pending = synchronized(passwordLock) {
             passwordOperationCancelled = true
             val op = pendingPasswordOperation
             pendingPasswordOperation = null
+            if (clearInFlight) {
+                inFlightPasswordOperation = null
+            }
             op
         }
         if (pending != null && pending.continuation.isActive) {
@@ -1696,17 +1723,34 @@ class BleService(private val context: Context) {
     }
 
     private fun handlePasswordReadResult(
+        gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
         status: Int
     ) {
         val operation = synchronized(passwordLock) {
-            val pending = pendingPasswordOperation
-            if (pending == null || pending.isWrite || pending.uuid != characteristic.uuid) {
+            val inFlight = inFlightPasswordOperation
+            if (inFlight == null ||
+                inFlight.isWrite ||
+                inFlight.uuid != characteristic.uuid ||
+                inFlight.gatt !== gatt
+            ) {
                 return
             }
-            pendingPasswordOperation = null
-            pending
+            // The sole in-flight read has now drained; a new attempt may start.
+            inFlightPasswordOperation = null
+            val pending = pendingPasswordOperation
+            if (pending != null && pending.id == inFlight.id) {
+                pendingPasswordOperation = null
+                pending
+            } else {
+                null
+            }
+        }
+        if (operation == null) {
+            // Stale callback after timeout/cancellation: drained only.
+            Log.d(TAG, "Drained stale password backup read callback: status=$status")
+            return
         }
         val continuation = operation.continuation
         if (!continuation.isActive) return
@@ -1729,16 +1773,33 @@ class BleService(private val context: Context) {
     }
 
     private fun handlePasswordWriteResult(
+        gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
         status: Int
     ) {
         val operation = synchronized(passwordLock) {
-            val pending = pendingPasswordOperation
-            if (pending == null || !pending.isWrite || pending.uuid != characteristic.uuid) {
+            val inFlight = inFlightPasswordOperation
+            if (inFlight == null ||
+                !inFlight.isWrite ||
+                inFlight.uuid != characteristic.uuid ||
+                inFlight.gatt !== gatt
+            ) {
                 return
             }
-            pendingPasswordOperation = null
-            pending
+            // The sole in-flight write has now drained; a new attempt may start.
+            inFlightPasswordOperation = null
+            val pending = pendingPasswordOperation
+            if (pending != null && pending.id == inFlight.id) {
+                pendingPasswordOperation = null
+                pending
+            } else {
+                null
+            }
+        }
+        if (operation == null) {
+            // Stale callback after timeout/cancellation: drained only.
+            Log.d(TAG, "Drained stale password backup select callback: status=$status")
+            return
         }
         val continuation = operation.continuation
         if (!continuation.isActive) return
@@ -1857,6 +1918,30 @@ class BleService(private val context: Context) {
         }
     }
 
+    /**
+     * Waits for a previously issued backup GATT operation to deliver its
+     * callback before a new operation is issued. Bounded, cancellable, and
+     * aware of connection loss.
+     */
+    private suspend fun awaitPasswordInFlightDrain() {
+        val deadline = System.currentTimeMillis() + PASSWORD_BACKUP_DRAIN_TIMEOUT_MS
+        while (synchronized(passwordLock) { inFlightPasswordOperation != null }) {
+            val cancelled = synchronized(passwordLock) { passwordOperationCancelled }
+            if (cancelled) throw PasswordBackupException.Cancelled()
+            if (_connectionState.value !is BleConnectionState.Connected) {
+                throw PasswordBackupException.Disconnected()
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                Log.w(TAG, "Timed out waiting for previous password backup GATT callback")
+                throw PasswordBackupException.TransportFailure(
+                    message = "Previous Bluetooth backup operation did not complete",
+                    transient = false
+                )
+            }
+            delay(50)
+        }
+    }
+
     private suspend fun performPasswordGattOperation(
         description: String,
         characteristicUuid: UUID,
@@ -1870,6 +1955,12 @@ class BleService(private val context: Context) {
         if (synchronized(passwordLock) { passwordOperationCancelled }) {
             throw PasswordBackupException.Cancelled()
         }
+        // Never issue a new GATT operation while an older one is still in flight;
+        // wait for its callback so stale completion is impossible.
+        awaitPasswordInFlightDrain()
+        if (synchronized(passwordLock) { passwordOperationCancelled }) {
+            throw PasswordBackupException.Cancelled()
+        }
         val gatt = requirePasswordBackupGatt()
         val result = withTimeoutOrNull(READ_TIMEOUT_MS) {
             suspendCancellableCoroutine<ByteArray> { continuation ->
@@ -1877,19 +1968,26 @@ class BleService(private val context: Context) {
                 val rejected = synchronized(passwordLock) {
                     if (passwordOperationCancelled) {
                         PasswordBackupException.Cancelled()
-                    } else if (pendingPasswordOperation != null) {
+                    } else if (pendingPasswordOperation != null || inFlightPasswordOperation != null) {
                         PasswordBackupException.TransportFailure(
                             message = "Another Bluetooth operation is in progress",
                             transient = false
                         )
                     } else {
+                        val opId = ++nextPasswordOperationId
                         val op = PendingPasswordOperation(
-                            id = ++nextPasswordOperationId,
+                            id = opId,
                             uuid = characteristicUuid,
                             isWrite = isWrite,
                             continuation = continuation
                         )
                         pendingPasswordOperation = op
+                        inFlightPasswordOperation = InFlightPasswordOperation(
+                            id = opId,
+                            uuid = characteristicUuid,
+                            isWrite = isWrite,
+                            gatt = gatt
+                        )
                         operation = op
                         null
                     }
@@ -1909,7 +2007,28 @@ class BleService(private val context: Context) {
                         if (pendingPasswordOperation?.id == startedOperation.id) {
                             pendingPasswordOperation = null
                         }
+                        // Leave inFlightPasswordOperation set: the GATT callback
+                        // may still arrive and must be drained before reuse.
                     }
+                }
+                val canStart = synchronized(passwordLock) {
+                    pendingPasswordOperation?.id == startedOperation.id && !passwordOperationCancelled
+                }
+                if (!canStart) {
+                    // Cancelled/timed out before the GATT operation was issued:
+                    // no callback will follow, so release the in-flight marker.
+                    synchronized(passwordLock) {
+                        if (pendingPasswordOperation?.id == startedOperation.id) {
+                            pendingPasswordOperation = null
+                        }
+                        if (inFlightPasswordOperation?.id == startedOperation.id) {
+                            inFlightPasswordOperation = null
+                        }
+                    }
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(PasswordBackupException.Cancelled())
+                    }
+                    return@suspendCancellableCoroutine
                 }
                 val started = try {
                     start(gatt)
@@ -1919,12 +2038,15 @@ class BleService(private val context: Context) {
                 }
                 if (!started) {
                     val removed = synchronized(passwordLock) {
-                        if (pendingPasswordOperation?.id == startedOperation.id) {
+                        val pendingMatches = pendingPasswordOperation?.id == startedOperation.id
+                        if (pendingMatches) {
                             pendingPasswordOperation = null
-                            true
-                        } else {
-                            false
                         }
+                        val inFlightMatches = inFlightPasswordOperation?.id == startedOperation.id
+                        if (inFlightMatches) {
+                            inFlightPasswordOperation = null
+                        }
+                        pendingMatches || inFlightMatches
                     }
                     if (removed && continuation.isActive) {
                         continuation.resumeWithException(
@@ -1967,7 +2089,7 @@ class BleService(private val context: Context) {
     private fun clearAllOperationState() {
         Log.d(TAG, "Clearing all operation state variables")
 
-        cancelPendingPasswordOperation("Disconnected")
+        cancelPendingPasswordOperation("Disconnected", clearInFlight = true)
 
         // Remove any pending handler callbacks
         handler.removeCallbacksAndMessages(null)

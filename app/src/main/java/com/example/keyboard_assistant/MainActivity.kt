@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -115,13 +116,16 @@ class MainActivity : ComponentActivity() {
             KeyboardAssistantTheme {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val userMessage by viewModel.userMessage.collectAsState()
-                var pendingBackupFileName by remember { mutableStateOf<String?>(null) }
+                var pendingBackupFileName by rememberSaveable { mutableStateOf("") }
                 val createBackupDocumentLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.CreateDocument("application/json")
                 ) { uri ->
-                    val fileName = pendingBackupFileName
-                    pendingBackupFileName = null
-                    if (uri != null && fileName != null) {
+                    val pendingFileName = pendingBackupFileName
+                    pendingBackupFileName = ""
+                    if (uri != null) {
+                        val fileName = PasswordBackupExport.resolveResultFileName(
+                            pendingFileName.takeIf { it.isNotBlank() }
+                        )
                         viewModel.exportPasswordBackup(uri, fileName)
                     }
                 }

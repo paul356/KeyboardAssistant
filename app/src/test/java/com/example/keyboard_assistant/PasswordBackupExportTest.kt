@@ -227,4 +227,21 @@ class PasswordBackupExportTest {
             PasswordBackupExport.suggestFileName(LocalDateTime.of(2026, 12, 26, 21, 14, 15))
         )
     }
+
+    @Test
+    fun resultFileNameFallsBackWhenPendingNameWasLost() {
+        val now = LocalDateTime.of(2026, 12, 26, 21, 14, 15)
+        assertEquals(
+            "chosen-name.json",
+            PasswordBackupExport.resolveResultFileName("chosen-name.json", now)
+        )
+        assertEquals(
+            "esp32-keyboard-password-backup-20261226-211415.json",
+            PasswordBackupExport.resolveResultFileName(null, now)
+        )
+        assertEquals(
+            "esp32-keyboard-password-backup-20261226-211415.json",
+            PasswordBackupExport.resolveResultFileName("   ", now)
+        )
+    }
 }

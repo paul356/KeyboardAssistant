@@ -129,6 +129,18 @@ object PasswordBackupExport {
         return "esp32-keyboard-password-backup-$stamp.json"
     }
 
+    /**
+     * Resolves the filename to report after the SAF picker returns. If the
+     * pending name was lost (for example after activity/process recreation),
+     * fall back to a fresh valid suggested filename instead of dropping export.
+     */
+    fun resolveResultFileName(
+        pendingFileName: String?,
+        now: LocalDateTime = LocalDateTime.now()
+    ): String {
+        return pendingFileName?.takeIf { it.isNotBlank() } ?: suggestFileName(now)
+    }
+
     fun exportTimestamp(clock: Clock = Clock.systemDefaultZone()): String {
         return OffsetDateTime.now(clock)
             .truncatedTo(ChronoUnit.SECONDS)

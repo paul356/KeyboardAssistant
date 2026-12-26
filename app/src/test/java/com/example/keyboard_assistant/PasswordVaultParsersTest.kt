@@ -98,7 +98,6 @@ class PasswordVaultParsersTest {
         assertEquals(1, minRecord.id)
         assertEquals("a", minRecord.name)
         assertEquals(8, minRecord.ciphertext.size)
-        assertEquals(24, minRecord.encryptedPayloadSize)
         assertArrayEquals(minBytes, minRecord.rawRecord)
 
         val maxName = "N".repeat(24)

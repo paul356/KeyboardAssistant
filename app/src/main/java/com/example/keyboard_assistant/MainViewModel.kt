@@ -111,6 +111,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val passwordsExporting = _passwordsExporting.asStateFlow()
 
     private var passwordVaultJob: Job? = null
+    private var passwordVaultGeneration = 0
 
     // User notification state
     private val _userMessage = MutableStateFlow<String?>(null)
@@ -682,6 +683,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        cancelPasswordVaultRead()
         super.onCleared()
         bleService.disconnect()
     }
@@ -1145,8 +1147,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Password vault backup operations
 
     private fun cancelPasswordVaultRead() {
-        passwordVaultJob?.cancel()
+        val job = passwordVaultJob
         passwordVaultJob = null
+        passwordVaultGeneration++
+        job?.cancel()
+        // Also cancel any in-flight BLE backup operation explicitly. BleService
+        // keeps the GATT operation marked in-flight until its callback drains.
+        bleService.cancelPasswordVaultRead()
     }
 
     /**
@@ -1166,7 +1173,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_passwordsState.value === PasswordsUiState.Loading) {
             return
         }
-        passwordVaultJob?.cancel()
+        cancelPasswordVaultRead()
+        val generation = passwordVaultGeneration
         passwordVaultJob = viewModelScope.launch {
             _passwordsState.value = PasswordsUiState.Loading
             val result = try {
@@ -1175,6 +1183,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 VaultReadResult.Error("Password vault read failed: ${e.javaClass.simpleName}")
+            }
+            if (generation != passwordVaultGeneration) {
+                return@launch
             }
             if (result is VaultReadResult.Cancelled) {
                 if (_keyboardState.value.bleConnectionState is BleConnectionState.Connected) {

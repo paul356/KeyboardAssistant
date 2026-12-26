@@ -79,9 +79,6 @@ data class VaultRecord(
     val tag: ByteArray,
     val rawRecord: ByteArray
 ) {
-    /** Size of the encrypted payload (ciphertext + authentication tag). */
-    val encryptedPayloadSize: Int get() = ciphertext.size + tag.size
-
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is VaultRecord) return false
