@@ -57,10 +57,11 @@ ASCII 大小写不敏感方式，但显示保留原始大小写。`meta` 在所�
 `version=1`、操作码回显、标志/模式/字符集掩码/生成长度以及修剪后的名称和密钥长度
 （帧最大 168 字节）。`ADD`/`UPDATE` 生成模式要求非零字符集掩码且长度 8–64；手动模式
 要求 8–64 个不含空格的可打印密码。`UPDATE` 标志选择重命名（bit 0）和/或替换密码
-（bit 1）。结果（`0xE105`）返回状态码（OK、INVALID_ARG、BAD_AUTH、带剩余秒数的
-LOCKED、NOT_FOUND、FULL、NOT_INITIALIZED、ALREADY_INITIALIZED、BUSY、INTERNAL、
-DUPLICATE_NAME、RESERVED_NAME）。命令串行执行，写入仅尝试一次且不会自动重试；
-结果未知/超时后需先刷新再重试。认证失败遵循键盘共享锁定策略并显示剩余锁定秒数。
+（bit 1）。结果（`0xE105`）返回状态码（OK、INVALID_ARG、BAD_AUTH 与带剩余锁定秒数的
+LOCKED（非零时两者均显示剩余秒数）、NOT_FOUND、FULL、NOT_INITIALIZED、
+ALREADY_INITIALIZED、BUSY、INTERNAL、DUPLICATE_NAME、RESERVED_NAME）。命令串行执行，
+写入仅尝试一次且不会自动重试；结果未知/超时/取消后需先成功刷新，才能执行下一次
+管理命令。认证失败遵循键盘共享锁定策略，并在 BAD_AUTH 与 LOCKED 时显示剩余锁定秒数。
 
 ### 备份导出
 

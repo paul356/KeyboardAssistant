@@ -1254,31 +1254,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun rejectIfAdminUnavailable(opcode: Int): Boolean {
         val current = _passwordManagementState.value
-        if (current.busy) {
-            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
-                current = current,
-                opcode = opcode,
-                message = PasswordAdminMessages.describe(PasswordAdminStatus.BUSY, 0),
-                status = PasswordAdminStatus.BUSY
-            )
-            return true
-        }
-        if (_keyboardState.value.bleConnectionState !is BleConnectionState.Connected) {
-            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
-                current = current,
-                opcode = opcode,
-                message = "Keyboard is not connected"
-            )
-            return true
-        }
-        val supported = bleService.isPasswordAdminSupported()
-        _passwordAdminSupported.value = supported
-        if (!supported) {
-            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
-                current = current,
-                opcode = opcode,
-                message = "Firmware does not support password vault management"
-            )
+        val connected = _keyboardState.value.bleConnectionState is BleConnectionState.Connected
+        val decision = PasswordAdminEntryGuard.evaluate(
+            current = current,
+            opcode = opcode,
+            connected = connected,
+            adminSupported = {
+                val supported = bleService.isPasswordAdminSupported()
+                _passwordAdminSupported.value = supported
+                supported
+            }
+        )
+        if (decision is PasswordAdminEntryDecision.Rejected) {
+            _passwordManagementState.value = decision.state
             return true
         }
         return false
@@ -1490,14 +1478,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun launchPasswordAdmin(opcode: Int, request: PasswordAdminRequest) {
         val current = _passwordManagementState.value
-        if (current.busy) {
+        val stateRejection = PasswordAdminEntryGuard.rejectForState(current, opcode)
+        if (stateRejection != null) {
             request.clearSecrets()
-            _passwordManagementState.value = PasswordManagementReducer.onLocalRejection(
-                current = current,
-                opcode = opcode,
-                message = PasswordAdminMessages.describe(PasswordAdminStatus.BUSY, 0),
-                status = PasswordAdminStatus.BUSY
-            )
+            _passwordManagementState.value = stateRejection
             return
         }
         val generation = ++passwordAdminGeneration

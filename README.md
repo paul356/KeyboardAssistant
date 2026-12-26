@@ -68,12 +68,13 @@ name/secret lengths in a 10-byte header (max 168-byte frame). `ADD`/`UPDATE`
 generation requires a nonzero character-set mask and length 8–64; manual mode
 requires an 8–64 no-space printable password. `UPDATE` flags select rename
 (bit 0) and/or replace password (bit 1). Results (`0xE105`) carry a status code
-(OK, INVALID_ARG, BAD_AUTH, LOCKED with remaining seconds, NOT_FOUND, FULL,
-NOT_INITIALIZED, ALREADY_INITIALIZED, BUSY, INTERNAL, DUPLICATE_NAME,
-RESERVED_NAME). Commands are serialized, writes are a single attempt and are
-never automatically retried; an unknown/timeout outcome requires Refresh before
-retrying. Failed authentication uses the keyboard's shared lockout and shows
-the remaining lockout seconds.
+(OK, INVALID_ARG, BAD_AUTH and LOCKED with remaining lockout seconds when
+nonzero, NOT_FOUND, FULL, NOT_INITIALIZED, ALREADY_INITIALIZED, BUSY, INTERNAL,
+DUPLICATE_NAME, RESERVED_NAME). Commands are serialized, writes are a single
+attempt and are never automatically retried; an unknown/timeout/cancelled
+outcome requires a successful Refresh before any further management command.
+Failed authentication uses the keyboard's shared lockout and shows the remaining
+lockout seconds for both BAD_AUTH and LOCKED.
 
 ### Backup export
 

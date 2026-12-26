@@ -239,6 +239,15 @@ class PasswordManagementStateTest {
         ).feedback!!
         assertEquals("Incorrect local password", badAuth.message)
 
+        val badAuthWithRemaining = PasswordManagementReducer.onOutcome(
+            PasswordManagementUiState(),
+            PasswordAdminOpcodes.DELETE,
+            completed(PasswordAdminOpcodes.DELETE, PasswordAdminStatus.BAD_AUTH, lockout = 60)
+        ).feedback!!
+        assertTrue(badAuthWithRemaining.message.contains("Incorrect local password"))
+        assertTrue(badAuthWithRemaining.message.contains("60"))
+        assertEquals(60, badAuthWithRemaining.lockoutRemainingSeconds)
+
         val locked = PasswordManagementReducer.onOutcome(
             PasswordManagementUiState(),
             PasswordAdminOpcodes.ADD,
@@ -320,6 +329,152 @@ class PasswordManagementStateTest {
         )
         assertEquals("Name 'meta' is reserved", validationError.feedback!!.message)
         assertFalse(validationError.busy)
+    }
+
+    @Test
+    fun requiresRefreshRejectsAllAdminEntriesUntilSuccessfulRefresh() {
+        for (opcode in listOf(
+            PasswordAdminOpcodes.SETUP,
+            PasswordAdminOpcodes.ADD,
+            PasswordAdminOpcodes.UPDATE,
+            PasswordAdminOpcodes.DELETE
+        )) {
+            val requiresRefresh = PasswordManagementUiState(requiresRefresh = true)
+            var supportProbes = 0
+            val decision = PasswordAdminEntryGuard.evaluate(
+                current = requiresRefresh,
+                opcode = opcode,
+                connected = true,
+                adminSupported = { supportProbes++; true }
+            )
+            assertTrue("opcode=$opcode decision=$decision", decision is PasswordAdminEntryDecision.Rejected)
+            val rejected = (decision as PasswordAdminEntryDecision.Rejected).state
+            assertEquals("opcode=$opcode", 0, supportProbes)
+            assertTrue(rejected.requiresRefresh)
+            assertFalse(rejected.busy)
+            assertNull(rejected.activeOpcode)
+            assertTrue(rejected.feedback!!.isError)
+            assertFalse(rejected.feedback!!.closeDialog)
+            assertEquals(
+                PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE,
+                rejected.feedback!!.message
+            )
+            // The launch path applies the same guard before generation/emit.
+            assertEquals(
+                rejected,
+                PasswordAdminEntryGuard.rejectForState(requiresRefresh, opcode)
+            )
+            // Reducer invariant: onStart cannot enter busy while refresh is required.
+            assertEquals(
+                rejected,
+                PasswordManagementReducer.onStart(requiresRefresh, opcode)
+            )
+
+            // Only a completed refresh clears the requirement; then starts are allowed.
+            val refreshed = PasswordManagementReducer.onRefreshCompleted(rejected)
+            assertFalse(refreshed.requiresRefresh)
+            val allowed = PasswordAdminEntryGuard.evaluate(
+                current = refreshed,
+                opcode = opcode,
+                connected = true,
+                adminSupported = { supportProbes++; true }
+            )
+            assertTrue(allowed is PasswordAdminEntryDecision.Allowed)
+            assertEquals(1, supportProbes)
+            assertNull(PasswordAdminEntryGuard.rejectForState(refreshed, opcode))
+            val started = PasswordManagementReducer.onStart(refreshed, opcode)
+            assertTrue(started.busy)
+            assertEquals(opcode, started.activeOpcode)
+            assertFalse(started.requiresRefresh)
+        }
+    }
+
+    @Test
+    fun unknownOrCancelledOutcomeRequiresRefreshBeforeAnyOperation() {
+        val outcomes = listOf(
+            PasswordAdminOutcome.TransportError("outcome unknown", requiresRefresh = true),
+            PasswordAdminOutcome.Cancelled("cancelled")
+        )
+        for (outcome in outcomes) {
+            val blocked = PasswordManagementReducer.onOutcome(
+                PasswordManagementUiState(),
+                PasswordAdminOpcodes.ADD,
+                outcome
+            )
+            assertTrue(blocked.requiresRefresh)
+            for (opcode in listOf(
+                PasswordAdminOpcodes.SETUP,
+                PasswordAdminOpcodes.ADD,
+                PasswordAdminOpcodes.UPDATE,
+                PasswordAdminOpcodes.DELETE
+            )) {
+                var supportProbes = 0
+                val decision = PasswordAdminEntryGuard.evaluate(
+                    current = blocked,
+                    opcode = opcode,
+                    connected = true,
+                    adminSupported = { supportProbes++; true }
+                )
+                assertTrue(decision is PasswordAdminEntryDecision.Rejected)
+                assertEquals(0, supportProbes)
+                val rejected = (decision as PasswordAdminEntryDecision.Rejected).state
+                assertTrue(rejected.requiresRefresh)
+                assertFalse(rejected.busy)
+                assertEquals(PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE, rejected.feedback!!.message)
+            }
+            // A failed/incomplete refresh (no onRefreshCompleted) leaves the guard active.
+            val stillBlocked = PasswordManagementReducer.onLocalRejection(
+                blocked,
+                PasswordAdminOpcodes.DELETE,
+                PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE
+            )
+            assertTrue(stillBlocked.requiresRefresh)
+        }
+    }
+
+    @Test
+    fun entryGuardRejectsBusyDisconnectedAndUnsupportedStates() {
+        var supportProbes = 0
+        val busyDecision = PasswordAdminEntryGuard.evaluate(
+            current = PasswordManagementUiState(busy = true),
+            opcode = PasswordAdminOpcodes.ADD,
+            connected = true,
+            adminSupported = { supportProbes++; true }
+        )
+        val busyRejected = (busyDecision as PasswordAdminEntryDecision.Rejected).state
+        assertEquals(0, supportProbes)
+        assertEquals(PasswordAdminStatus.BUSY, busyRejected.feedback!!.status)
+        assertFalse(busyRejected.requiresRefresh)
+
+        val disconnectedDecision = PasswordAdminEntryGuard.evaluate(
+            current = PasswordManagementUiState(),
+            opcode = PasswordAdminOpcodes.SETUP,
+            connected = false,
+            adminSupported = { supportProbes++; true }
+        )
+        val disconnected = (disconnectedDecision as PasswordAdminEntryDecision.Rejected).state
+        assertEquals(0, supportProbes)
+        assertEquals("Keyboard is not connected", disconnected.feedback!!.message)
+
+        val unsupportedDecision = PasswordAdminEntryGuard.evaluate(
+            current = PasswordManagementUiState(),
+            opcode = PasswordAdminOpcodes.UPDATE,
+            connected = true,
+            adminSupported = { supportProbes++; false }
+        )
+        val unsupported = (unsupportedDecision as PasswordAdminEntryDecision.Rejected).state
+        assertEquals(1, supportProbes)
+        assertTrue(unsupported.feedback!!.message.contains("does not support"))
+
+        val allowed = PasswordAdminEntryGuard.evaluate(
+            current = PasswordManagementUiState(),
+            opcode = PasswordAdminOpcodes.DELETE,
+            connected = true,
+            adminSupported = { supportProbes++; true }
+        )
+        assertTrue(allowed is PasswordAdminEntryDecision.Allowed)
+        assertEquals(2, supportProbes)
+        assertNull(PasswordAdminEntryGuard.rejectForState(PasswordManagementUiState(), PasswordAdminOpcodes.DELETE))
     }
 
     @Test

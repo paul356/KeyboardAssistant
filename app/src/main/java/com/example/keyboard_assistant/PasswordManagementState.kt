@@ -110,10 +110,24 @@ object PasswordManagementReducer {
         current: PasswordManagementUiState,
         opcode: Int
     ): PasswordManagementUiState {
+        if (current.requiresRefresh) {
+            return rejectRefreshRequired(current, opcode)
+        }
         return current.copy(
             busy = true,
             activeOpcode = opcode,
             feedback = null
+        )
+    }
+
+    fun rejectRefreshRequired(
+        current: PasswordManagementUiState,
+        opcode: Int
+    ): PasswordManagementUiState {
+        return onLocalRejection(
+            current = current,
+            opcode = opcode,
+            message = PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE
         )
     }
 
@@ -291,6 +305,66 @@ object PasswordManagementFlow {
         val shouldReload = outcome is PasswordAdminOutcome.Completed &&
             PasswordManagementPolicy.requiresReload(opcode, outcome.result.status)
         return if (shouldReload) reloadedState else current
+    }
+}
+
+sealed interface PasswordAdminEntryDecision {
+    data object Allowed : PasswordAdminEntryDecision
+    data class Rejected(val state: PasswordManagementUiState) : PasswordAdminEntryDecision
+}
+
+/**
+ * Entry guard shared by every ViewModel admin entry point (setup/add/update/
+ * delete) and the launch path. A known-unknown/cancelled outcome requires a
+ * successful Refresh before another non-idempotent E104 command may start.
+ */
+object PasswordAdminEntryGuard {
+    fun rejectForState(
+        current: PasswordManagementUiState,
+        opcode: Int
+    ): PasswordManagementUiState? {
+        if (current.requiresRefresh) {
+            return PasswordManagementReducer.rejectRefreshRequired(current, opcode)
+        }
+        if (current.busy) {
+            return PasswordManagementReducer.onLocalRejection(
+                current = current,
+                opcode = opcode,
+                message = PasswordAdminMessages.describe(PasswordAdminStatus.BUSY, 0),
+                status = PasswordAdminStatus.BUSY
+            )
+        }
+        return null
+    }
+
+    fun evaluate(
+        current: PasswordManagementUiState,
+        opcode: Int,
+        connected: Boolean,
+        adminSupported: () -> Boolean
+    ): PasswordAdminEntryDecision {
+        rejectForState(current, opcode)?.let {
+            return PasswordAdminEntryDecision.Rejected(it)
+        }
+        if (!connected) {
+            return PasswordAdminEntryDecision.Rejected(
+                PasswordManagementReducer.onLocalRejection(
+                    current = current,
+                    opcode = opcode,
+                    message = "Keyboard is not connected"
+                )
+            )
+        }
+        if (!adminSupported()) {
+            return PasswordAdminEntryDecision.Rejected(
+                PasswordManagementReducer.onLocalRejection(
+                    current = current,
+                    opcode = opcode,
+                    message = "Firmware does not support password vault management"
+                )
+            )
+        }
+        return PasswordAdminEntryDecision.Allowed
     }
 }
 

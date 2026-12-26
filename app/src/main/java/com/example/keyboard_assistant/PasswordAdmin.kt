@@ -628,11 +628,17 @@ object PasswordAdminResultParser {
 }
 
 object PasswordAdminMessages {
+    const val REFRESH_REQUIRED_MESSAGE = "Refresh the password vault before retrying"
+
     fun describe(status: PasswordAdminStatus, lockoutRemainingSeconds: Int = 0): String {
         return when (status) {
             PasswordAdminStatus.OK -> "Success"
             PasswordAdminStatus.INVALID_ARGUMENT -> "Invalid request"
-            PasswordAdminStatus.BAD_AUTH -> "Incorrect local password"
+            PasswordAdminStatus.BAD_AUTH -> if (lockoutRemainingSeconds > 0) {
+                "Incorrect local password. Try again in $lockoutRemainingSeconds s"
+            } else {
+                "Incorrect local password"
+            }
             PasswordAdminStatus.LOCKED -> "Vault is locked. Try again in $lockoutRemainingSeconds s"
             PasswordAdminStatus.NOT_FOUND -> "Record not found"
             PasswordAdminStatus.FULL -> "Password vault is full"

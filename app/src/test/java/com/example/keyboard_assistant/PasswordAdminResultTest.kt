@@ -3,6 +3,7 @@
 package com.example.keyboard_assistant
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -71,6 +72,39 @@ class PasswordAdminResultTest {
         assertTrue(PasswordAdminMessages.describe(PasswordAdminStatus.ALREADY_INITIALIZED).contains("already initialized"))
         assertTrue(PasswordAdminMessages.describe(PasswordAdminStatus.INTERNAL).contains("internal"))
         assertTrue(PasswordAdminMessages.describe(PasswordAdminStatus.INVALID_ARGUMENT).contains("Invalid"))
+    }
+
+    @Test
+    fun badAuthMessageIncludesNonzeroRemainingLockoutSeconds() {
+        assertEquals("Incorrect local password", PasswordAdminMessages.describe(PasswordAdminStatus.BAD_AUTH))
+        assertEquals(
+            "Incorrect local password",
+            PasswordAdminMessages.describe(PasswordAdminStatus.BAD_AUTH, 0)
+        )
+        for ((seconds, low, high) in listOf(
+            Triple(1, 1, 0),
+            Triple(60, 60, 0),
+            Triple(255, 255, 0),
+            Triple(256, 0, 1),
+            Triple(65535, 255, 255)
+        )) {
+            val bytes = resultBytes(
+                PasswordAdminOpcodes.UPDATE,
+                PasswordAdminStatus.BAD_AUTH.code,
+                lockout = seconds
+            )
+            assertEquals(low, bytes[4].toInt() and 0xFF)
+            assertEquals(high, bytes[5].toInt() and 0xFF)
+            val parsed = PasswordAdminResultParser.parse(bytes, PasswordAdminOpcodes.UPDATE)
+            val result = (parsed as PasswordAdminParseResult.Parsed).result
+            assertEquals(PasswordAdminStatus.BAD_AUTH, result.status)
+            assertEquals(seconds, result.lockoutRemainingSeconds)
+            val message = PasswordAdminMessages.describe(result.status, result.lockoutRemainingSeconds)
+            assertTrue("seconds=$seconds message=$message", message.contains("Incorrect local password"))
+            assertTrue("seconds=$seconds message=$message", message.contains(seconds.toString()))
+            assertTrue("seconds=$seconds message=$message", message.contains("Try again"))
+            assertNotEquals("Incorrect local password", message)
+        }
     }
 
     @Test
