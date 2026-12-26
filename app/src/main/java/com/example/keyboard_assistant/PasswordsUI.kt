@@ -5,6 +5,7 @@ package com.example.keyboard_assistant
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,37 +13,127 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+
+private sealed interface PasswordDialog {
+    object Setup : PasswordDialog
+    object Add : PasswordDialog
+    data class Edit(val info: PasswordRecordInfo) : PasswordDialog
+    data class Delete(val info: PasswordRecordInfo) : PasswordDialog
+    data class Details(val info: PasswordRecordInfo) : PasswordDialog
+}
+
+private const val NAME_HELPER =
+    "1–15 printable ASCII characters; leading/trailing spaces trimmed; internal spaces allowed"
+private const val SECRET_HELPER =
+    "8–64 printable ASCII characters, no spaces"
+private const val LOCAL_PASSWORD_HELPER =
+    "Local vault password (8–64 printable ASCII characters, no spaces)"
 
 /**
- * Read-only Passwords tab: shows the encrypted vault status and the metadata
- * names/sizes of valid records, and exports the encrypted vault backup.
- * It never displays plaintext passwords and has no decrypt/edit/restore controls.
+ * Passwords tab: encrypted vault list/details and backup export, plus
+ * name-keyed management (setup/add/edit/delete) over E104/E105 when the
+ * keyboard firmware exposes it. Never decrypts records, never fetches or shows
+ * stored plaintext passwords, and never emits an input/typing command.
  */
 @Composable
 fun PasswordsScreen(
     state: PasswordsUiState,
     isExporting: Boolean,
+    adminSupported: Boolean,
+    managementState: PasswordManagementUiState,
     onRefresh: () -> Unit,
     onExportBackup: () -> Unit,
+    onClearManagementFeedback: () -> Unit,
+    onSetupVault: (localPassword: String) -> Unit,
+    onAddPassword: (
+        newName: String,
+        generate: Boolean,
+        charsetMask: Int,
+        genLen: Int,
+        manualSecret: String,
+        localPassword: String
+    ) -> Unit,
+    onUpdatePassword: (
+        targetName: String,
+        rename: Boolean,
+        newName: String,
+        replacePassword: Boolean,
+        generate: Boolean,
+        charsetMask: Int,
+        genLen: Int,
+        manualSecret: String,
+        localPassword: String
+    ) -> Unit,
+    onDeletePassword: (targetName: String, localPassword: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val canRefresh = PasswordVaultStateReducer.canRefresh(state)
-    val canExport = PasswordVaultStateReducer.canExport(state) && !isExporting
     val records = (state as? PasswordsUiState.Records)?.records ?: emptyList()
+    val recordInfos = PasswordRecordNames.analyze(records)
+    val existingNames = PasswordRecordNames.existingNames(records)
+
+    var dialog by remember { mutableStateOf<PasswordDialog?>(null) }
+
+    val canManage = PasswordManagementGating.canManage(state, managementState, adminSupported)
+    val canSetup = PasswordManagementGating.canSetup(state, managementState, adminSupported)
+    val canRefresh = PasswordManagementGating.canRefresh(state, managementState)
+    val canExport = PasswordManagementGating.canExport(state, managementState, isExporting)
+
+    LaunchedEffect(state) {
+        if (state is PasswordsUiState.Disconnected ||
+            state is PasswordsUiState.Unsupported ||
+            state is PasswordsUiState.Loading
+        ) {
+            dialog = null
+        }
+    }
+
+    LaunchedEffect(managementState.feedback) {
+        val feedback = managementState.feedback
+        if (feedback != null && feedback.closeDialog) {
+            dialog = null
+        }
+    }
+
+    fun openDialog(next: PasswordDialog) {
+        onClearManagementFeedback()
+        dialog = next
+    }
+
+    val closeDialog = {
+        onClearManagementFeedback()
+        dialog = null
+    }
 
     Column(
         modifier = modifier
@@ -55,22 +146,59 @@ fun PasswordsScreen(
         )
         Spacer(modifier = Modifier.height(8.dp))
 
-        PasswordVaultStatusCard(state)
+        PasswordVaultStatusCard(
+            state = state,
+            adminSupported = adminSupported,
+            managementState = managementState,
+            canSetup = canSetup,
+            onSetupClick = { openDialog(PasswordDialog.Setup) }
+        )
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "Backups contain encrypted password records and plaintext record names. " +
-                "They do not include your local password or plaintext passwords, and can only " +
-                "be used with backup-aware keyboard firmware.",
+            text = "Records are keyed by their plaintext name. The App never decrypts records " +
+                "or shows stored passwords, and there is no input/typing control; passwords " +
+                "remain encrypted on the keyboard.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (managementState.requiresRefresh) {
+            Text(
+                text = "The last operation outcome is unknown. Tap Refresh to reload the vault " +
+                    "before trying another change.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        if (!adminSupported &&
+            (state is PasswordsUiState.Uninitialized ||
+                state is PasswordsUiState.Empty ||
+                state is PasswordsUiState.Records)
+        ) {
+            Text(
+                text = "This firmware exposes encrypted backup only. Vault management " +
+                    "(setup/add/edit/delete) is not supported; listing and backup export still work.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            OutlinedButton(
+                onClick = { openDialog(PasswordDialog.Add) },
+                enabled = canManage,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Add Password")
+            }
             OutlinedButton(
                 onClick = onRefresh,
                 enabled = canRefresh,
@@ -78,44 +206,131 @@ fun PasswordsScreen(
             ) {
                 Text("Refresh")
             }
-            Button(
-                onClick = onExportBackup,
-                enabled = canExport,
-                modifier = Modifier.weight(1f)
-            ) {
-                if (isExporting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Text("Export backup")
-                }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Button(
+            onClick = onExportBackup,
+            enabled = canExport,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (isExporting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Text("Export Backup")
             }
         }
-        Spacer(modifier = Modifier.height(12.dp))
 
+        val pageFeedback = managementState.feedback
+        if (pageFeedback != null && dialog == null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = pageFeedback.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (pageFeedback.isError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                }
+            )
+        }
+
+        val duplicateCount = recordInfos.count { it.duplicateName }
+        if (duplicateCount > 0) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Duplicate record names detected. Duplicate rows cannot be edited or " +
+                    "deleted until resolved.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            if (records.isNotEmpty()) {
+            if (recordInfos.isNotEmpty()) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(records, key = { it.id }) { record ->
-                        PasswordRecordCard(record)
+                    itemsIndexed(recordInfos) { _, info ->
+                        PasswordRecordCard(
+                            info = info,
+                            canEditDelete = canManage && info.manageable,
+                            onViewDetails = { openDialog(PasswordDialog.Details(info)) },
+                            onEdit = { openDialog(PasswordDialog.Edit(info)) },
+                            onDelete = { openDialog(PasswordDialog.Delete(info)) }
+                        )
                     }
                 }
             }
         }
     }
+
+    when (val current = dialog) {
+        null -> Unit
+        PasswordDialog.Setup -> SetupVaultDialog(
+            busy = managementState.busy,
+            requiresRefresh = managementState.requiresRefresh,
+            feedback = managementState.feedback,
+            onDismiss = closeDialog,
+            onSubmit = { localPassword -> onSetupVault(localPassword) }
+        )
+        PasswordDialog.Add -> AddPasswordDialog(
+            existingNames = existingNames,
+            busy = managementState.busy,
+            requiresRefresh = managementState.requiresRefresh,
+            feedback = managementState.feedback,
+            onDismiss = closeDialog,
+            onSubmit = { name, generate, mask, genLen, manualSecret, localPassword ->
+                onAddPassword(name, generate, mask, genLen, manualSecret, localPassword)
+            }
+        )
+        is PasswordDialog.Edit -> EditPasswordDialog(
+            info = current.info,
+            existingNames = existingNames,
+            busy = managementState.busy,
+            requiresRefresh = managementState.requiresRefresh,
+            feedback = managementState.feedback,
+            onDismiss = closeDialog,
+            onSubmit = { target, rename, newName, replace, generate, mask, genLen, manualSecret, local ->
+                onUpdatePassword(
+                    target, rename, newName, replace, generate, mask, genLen, manualSecret, local
+                )
+            }
+        )
+        is PasswordDialog.Delete -> DeletePasswordDialog(
+            info = current.info,
+            busy = managementState.busy,
+            requiresRefresh = managementState.requiresRefresh,
+            feedback = managementState.feedback,
+            onDismiss = closeDialog,
+            onSubmit = { target, localPassword -> onDeletePassword(target, localPassword) }
+        )
+        is PasswordDialog.Details -> RecordDetailsDialog(
+            info = current.info,
+            canManage = canManage && current.info.manageable,
+            onDismiss = closeDialog,
+            onEdit = { openDialog(PasswordDialog.Edit(current.info)) },
+            onDelete = { openDialog(PasswordDialog.Delete(current.info)) }
+        )
+    }
 }
 
 @Composable
-private fun PasswordVaultStatusCard(state: PasswordsUiState) {
+private fun PasswordVaultStatusCard(
+    state: PasswordsUiState,
+    adminSupported: Boolean,
+    managementState: PasswordManagementUiState,
+    canSetup: Boolean,
+    onSetupClick: () -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
@@ -132,7 +347,7 @@ private fun PasswordVaultStatusCard(state: PasswordsUiState) {
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Connect to a keyboard from the Keyboard tab to read the encrypted vault.",
+                        text = "Connect to a keyboard from the Keyboard tab to read or manage the encrypted vault.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -187,10 +402,23 @@ private fun PasswordVaultStatusCard(state: PasswordsUiState) {
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "No password vault was found on the keyboard.",
+                        text = if (adminSupported) {
+                            "No password vault was found on the keyboard. Set up a local password to create one."
+                        } else {
+                            "No password vault was found on the keyboard, and this firmware does not support vault setup."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (adminSupported) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(
+                            onClick = onSetupClick,
+                            enabled = canSetup
+                        ) {
+                            Text("Set Up Vault")
+                        }
+                    }
                 }
                 is PasswordsUiState.Empty -> {
                     Text(
@@ -232,12 +460,26 @@ private fun PasswordVaultStatusCard(state: PasswordsUiState) {
                     )
                 }
             }
+            if (managementState.busy) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Sending password command to keyboard...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun PasswordRecordCard(record: VaultRecord) {
+private fun PasswordRecordCard(
+    info: PasswordRecordInfo,
+    canEditDelete: Boolean,
+    onViewDetails: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
@@ -249,21 +491,873 @@ private fun PasswordRecordCard(record: VaultRecord) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "ID ${record.id.toString().padStart(2, '0')}",
+                    text = info.displayTitle,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Encrypted record: ${record.rawRecord.size} B",
+                    text = "Encrypted record: ${info.record.rawRecord.size} B",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            if (info.unmanageableReason != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = info.unmanageableReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                TextButton(onClick = onViewDetails) {
+                    Text("View details")
+                }
+                TextButton(onClick = onEdit, enabled = canEditDelete) {
+                    Text("Edit")
+                }
+                TextButton(onClick = onDelete, enabled = canEditDelete) {
+                    Text("Delete")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PasswordDialogShell(
+    title: String,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(8.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialogFeedback(
+    busy: Boolean,
+    feedback: PasswordManagementFeedback?,
+    opcode: Int,
+    localError: String?
+) {
+    if (busy) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            Text("Sending to keyboard...", style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        return
+    }
+    val message = localError
+        ?: feedback?.takeIf { it.opcode == opcode && !it.closeDialog }?.message
+    if (message != null) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun SecretTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        enabled = enabled,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        modifier = modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun ModeSelector(
+    generate: Boolean,
+    onGenerateChange: (Boolean) -> Unit,
+    enabled: Boolean
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(
+            selected = generate,
+            onClick = { onGenerateChange(true) },
+            enabled = enabled
+        )
+        Text("Generate")
+        Spacer(modifier = Modifier.width(16.dp))
+        RadioButton(
+            selected = !generate,
+            onClick = { onGenerateChange(false) },
+            enabled = enabled
+        )
+        Text("Manual")
+    }
+}
+
+@Composable
+private fun CharsetCheckboxes(
+    charsetMask: Int,
+    charsetError: String?,
+    enabled: Boolean,
+    onMaskChange: (Int) -> Unit,
+    onCharsetError: (String?) -> Unit
+) {
+    Column {
+        Text(
+            text = "Character sets",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium
+        )
+        for ((bit, label) in PasswordCharsetBits.OPTIONS) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Checkbox(
+                    checked = (charsetMask and bit) != 0,
+                    enabled = enabled,
+                    onCheckedChange = { checked ->
+                        val result = PasswordCharsetSelection.toggle(charsetMask, bit, checked)
+                        onMaskChange(result.mask)
+                        onCharsetError(
+                            if (result.rejectedLast) PasswordCharsetSelection.LAST_SET_MESSAGE else null
+                        )
+                    }
+                )
+                Text(label)
+            }
+        }
+        if (charsetError != null) {
             Text(
-                text = record.name,
-                style = MaterialTheme.typography.bodyLarge
+                text = charsetError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
             )
         }
+    }
+}
+
+@Composable
+private fun SetupVaultDialog(
+    busy: Boolean,
+    requiresRefresh: Boolean,
+    feedback: PasswordManagementFeedback?,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit
+) {
+    var localPassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val enabled = !busy && !requiresRefresh
+
+    fun clearSecrets() {
+        localPassword = ""
+        confirmPassword = ""
+    }
+
+    PasswordDialogShell(
+        title = "Set Up Password Vault",
+        busy = busy,
+        onDismiss = {
+            clearSecrets()
+            localError = null
+            onDismiss()
+        }
+    ) {
+        Text(
+            text = "Choose the local vault password used to authorize password management on the keyboard. " +
+                "It is sent once over the encrypted link and never stored by the App.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        SecretTextField(
+            value = localPassword,
+            onValueChange = { localPassword = it; localError = null },
+            label = "Local password",
+            enabled = enabled
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        SecretTextField(
+            value = confirmPassword,
+            onValueChange = { confirmPassword = it; localError = null },
+            label = "Confirm local password",
+            enabled = enabled
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = LOCAL_PASSWORD_HELPER,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        DialogFeedback(busy, feedback, PasswordAdminOpcodes.SETUP, localError)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(
+                onClick = {
+                    clearSecrets()
+                    localError = null
+                    onDismiss()
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Cancel")
+            }
+            Button(
+                onClick = {
+                    val local = localPassword
+                    val error = when {
+                        local != confirmPassword -> "Local passwords do not match"
+                        PasswordSecretRules.validate(local) != null ->
+                            "Local password must be 8–64 printable ASCII characters without spaces"
+                        else -> null
+                    }
+                    localError = error
+                    if (error == null) {
+                        onSubmit(local)
+                        clearSecrets()
+                    }
+                },
+                enabled = enabled,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Set Up Vault")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddPasswordDialog(
+    existingNames: List<String>,
+    busy: Boolean,
+    requiresRefresh: Boolean,
+    feedback: PasswordManagementFeedback?,
+    onDismiss: () -> Unit,
+    onSubmit: (
+        name: String,
+        generate: Boolean,
+        charsetMask: Int,
+        genLen: Int,
+        manualSecret: String,
+        localPassword: String
+    ) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var generate by remember { mutableStateOf(true) }
+    var charsetMask by remember { mutableStateOf(PasswordCharsetBits.ALL) }
+    var charsetError by remember { mutableStateOf<String?>(null) }
+    var genLenText by remember {
+        mutableStateOf(PasswordGenerationRules.DEFAULT_LENGTH.toString())
+    }
+    var manualSecret by remember { mutableStateOf("") }
+    var localPassword by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val enabled = !busy && !requiresRefresh
+
+    fun clearSecrets() {
+        manualSecret = ""
+        localPassword = ""
+    }
+
+    PasswordDialogShell(
+        title = "Add Password",
+        busy = busy,
+        onDismiss = {
+            clearSecrets()
+            localError = null
+            onDismiss()
+        }
+    ) {
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it; localError = null },
+            label = { Text("Record name") },
+            singleLine = true,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = NAME_HELPER,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        ModeSelector(
+            generate = generate,
+            onGenerateChange = { generate = it; localError = null },
+            enabled = enabled
+        )
+        if (generate) {
+            OutlinedTextField(
+                value = genLenText,
+                onValueChange = { text ->
+                    genLenText = text.filter { it.isDigit() }.take(3)
+                    localError = null
+                },
+                label = { Text("Generated length (8–64)") },
+                singleLine = true,
+                enabled = enabled,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            CharsetCheckboxes(
+                charsetMask = charsetMask,
+                charsetError = charsetError,
+                enabled = enabled,
+                onMaskChange = { charsetMask = it; localError = null },
+                onCharsetError = { charsetError = it }
+            )
+        } else {
+            SecretTextField(
+                value = manualSecret,
+                onValueChange = { manualSecret = it; localError = null },
+                label = "Password",
+                enabled = enabled
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = SECRET_HELPER,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        SecretTextField(
+            value = localPassword,
+            onValueChange = { localPassword = it; localError = null },
+            label = "Local password",
+            enabled = enabled
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Required to authorize changes to an initialized vault.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        DialogFeedback(busy, feedback, PasswordAdminOpcodes.ADD, localError)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(
+                onClick = {
+                    clearSecrets()
+                    localError = null
+                    onDismiss()
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Cancel")
+            }
+            Button(
+                onClick = {
+                    val nameCheck = PasswordNameRules.check(name, existingNames)
+                    if (nameCheck is PasswordNameValidation.Invalid) {
+                        localError = nameCheck.error.message
+                        return@Button
+                    }
+                    if (generate) {
+                        if (charsetMask !in 1..PasswordCharsetBits.ALL) {
+                            localError = PasswordCharsetSelection.LAST_SET_MESSAGE
+                            return@Button
+                        }
+                        val len = genLenText.toIntOrNull()
+                        if (len == null || !PasswordGenerationRules.isValidLength(len)) {
+                            localError = "Generated password length must be 8–64"
+                            return@Button
+                        }
+                    } else if (PasswordSecretRules.validate(manualSecret) != null) {
+                        localError = "Password must be 8–64 printable ASCII characters without spaces"
+                        return@Button
+                    }
+                    if (PasswordSecretRules.validate(localPassword) != null) {
+                        localError = "Local password must be 8–64 printable ASCII characters without spaces"
+                        return@Button
+                    }
+                    localError = null
+                    charsetError = null
+                    if (generate) {
+                        val len = genLenText.toInt()
+                        val mask = charsetMask
+                        val local = localPassword
+                        manualSecret = ""
+                        localPassword = ""
+                        onSubmit(name, true, mask, len, "", local)
+                    } else {
+                        val secret = manualSecret
+                        val local = localPassword
+                        manualSecret = ""
+                        localPassword = ""
+                        onSubmit(name, false, 0, 0, secret, local)
+                    }
+                },
+                enabled = enabled,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Add Password")
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditPasswordDialog(
+    info: PasswordRecordInfo,
+    existingNames: List<String>,
+    busy: Boolean,
+    requiresRefresh: Boolean,
+    feedback: PasswordManagementFeedback?,
+    onDismiss: () -> Unit,
+    onSubmit: (
+        targetName: String,
+        rename: Boolean,
+        newName: String,
+        replacePassword: Boolean,
+        generate: Boolean,
+        charsetMask: Int,
+        genLen: Int,
+        manualSecret: String,
+        localPassword: String
+    ) -> Unit
+) {
+    val currentName = info.displayName
+    var rename by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf(currentName) }
+    var replacePassword by remember { mutableStateOf(false) }
+    var generate by remember { mutableStateOf(true) }
+    var charsetMask by remember { mutableStateOf(PasswordCharsetBits.ALL) }
+    var charsetError by remember { mutableStateOf<String?>(null) }
+    var genLenText by remember {
+        mutableStateOf(PasswordGenerationRules.DEFAULT_LENGTH.toString())
+    }
+    var manualSecret by remember { mutableStateOf("") }
+    var localPassword by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val enabled = !busy && !requiresRefresh
+
+    fun clearSecrets() {
+        manualSecret = ""
+        localPassword = ""
+    }
+
+    PasswordDialogShell(
+        title = "Edit Password",
+        busy = busy,
+        onDismiss = {
+            clearSecrets()
+            localError = null
+            onDismiss()
+        }
+    ) {
+        Text(
+            text = "Current name: $currentName",
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Existing passwords cannot be viewed. Rename the record and/or replace its password.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = rename,
+                enabled = enabled,
+                onCheckedChange = { rename = it; localError = null }
+            )
+            Text("Rename record")
+        }
+        if (rename) {
+            OutlinedTextField(
+                value = newName,
+                onValueChange = { newName = it; localError = null },
+                label = { Text("New record name") },
+                singleLine = true,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = NAME_HELPER,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = replacePassword,
+                enabled = enabled,
+                onCheckedChange = { replacePassword = it; localError = null }
+            )
+            Text("Replace password")
+        }
+        if (replacePassword) {
+            ModeSelector(
+                generate = generate,
+                onGenerateChange = { generate = it; localError = null },
+                enabled = enabled
+            )
+            if (generate) {
+                OutlinedTextField(
+                    value = genLenText,
+                    onValueChange = { text ->
+                        genLenText = text.filter { it.isDigit() }.take(3)
+                        localError = null
+                    },
+                    label = { Text("Generated length (8–64)") },
+                    singleLine = true,
+                    enabled = enabled,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                CharsetCheckboxes(
+                    charsetMask = charsetMask,
+                    charsetError = charsetError,
+                    enabled = enabled,
+                    onMaskChange = { charsetMask = it; localError = null },
+                    onCharsetError = { charsetError = it }
+                )
+            } else {
+                SecretTextField(
+                    value = manualSecret,
+                    onValueChange = { manualSecret = it; localError = null },
+                    label = "New password",
+                    enabled = enabled
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = SECRET_HELPER,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+
+        SecretTextField(
+            value = localPassword,
+            onValueChange = { localPassword = it; localError = null },
+            label = "Local password",
+            enabled = enabled
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Required to authorize changes to the vault.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        DialogFeedback(busy, feedback, PasswordAdminOpcodes.UPDATE, localError)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(
+                onClick = {
+                    clearSecrets()
+                    localError = null
+                    onDismiss()
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Cancel")
+            }
+            Button(
+                onClick = {
+                    if (!rename && !replacePassword) {
+                        localError = "Choose to rename the record or replace its password"
+                        return@Button
+                    }
+                    if (rename) {
+                        val nameCheck = PasswordNameRules.check(
+                            newName,
+                            existingNames,
+                            ownName = currentName
+                        )
+                        if (nameCheck is PasswordNameValidation.Invalid) {
+                            localError = nameCheck.error.message
+                            return@Button
+                        }
+                    }
+                    var len = 0
+                    var mask = 0
+                    if (replacePassword) {
+                        if (generate) {
+                            if (charsetMask !in 1..PasswordCharsetBits.ALL) {
+                                localError = PasswordCharsetSelection.LAST_SET_MESSAGE
+                                return@Button
+                            }
+                            val parsed = genLenText.toIntOrNull()
+                            if (parsed == null || !PasswordGenerationRules.isValidLength(parsed)) {
+                                localError = "Generated password length must be 8–64"
+                                return@Button
+                            }
+                            len = parsed
+                            mask = charsetMask
+                        } else if (PasswordSecretRules.validate(manualSecret) != null) {
+                            localError = "Password must be 8–64 printable ASCII characters without spaces"
+                            return@Button
+                        }
+                    }
+                    if (PasswordSecretRules.validate(localPassword) != null) {
+                        localError = "Local password must be 8–64 printable ASCII characters without spaces"
+                        return@Button
+                    }
+                    localError = null
+                    charsetError = null
+                    val target = currentName
+                    val renameFlag = rename
+                    val renameValue = if (rename) newName else ""
+                    val replaceFlag = replacePassword
+                    val generateFlag = replacePassword && generate
+                    val maskValue = if (generateFlag) mask else 0
+                    val lenValue = if (generateFlag) len else 0
+                    val secretValue = if (replacePassword && !generate) manualSecret else ""
+                    val local = localPassword
+                    clearSecrets()
+                    onSubmit(
+                        target, renameFlag, renameValue, replaceFlag,
+                        generateFlag, maskValue, lenValue, secretValue, local
+                    )
+                },
+                enabled = enabled,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Save Changes")
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeletePasswordDialog(
+    info: PasswordRecordInfo,
+    busy: Boolean,
+    requiresRefresh: Boolean,
+    feedback: PasswordManagementFeedback?,
+    onDismiss: () -> Unit,
+    onSubmit: (targetName: String, localPassword: String) -> Unit
+) {
+    val targetName = info.displayName
+    var localPassword by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val enabled = !busy && !requiresRefresh
+
+    fun clearSecrets() {
+        localPassword = ""
+    }
+
+    PasswordDialogShell(
+        title = "Delete Password",
+        busy = busy,
+        onDismiss = {
+            clearSecrets()
+            localError = null
+            onDismiss()
+        }
+    ) {
+        Text(
+            text = "Delete record \"$targetName\" from the keyboard vault? This cannot be undone.",
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        SecretTextField(
+            value = localPassword,
+            onValueChange = { localPassword = it; localError = null },
+            label = "Local password",
+            enabled = enabled
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Required to authorize deletion.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        DialogFeedback(busy, feedback, PasswordAdminOpcodes.DELETE, localError)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(
+                onClick = {
+                    clearSecrets()
+                    localError = null
+                    onDismiss()
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Cancel")
+            }
+            Button(
+                onClick = {
+                    if (PasswordSecretRules.validate(localPassword) != null) {
+                        localError = "Local password must be 8–64 printable ASCII characters without spaces"
+                        return@Button
+                    }
+                    localError = null
+                    val local = localPassword
+                    clearSecrets()
+                    onSubmit(targetName, local)
+                },
+                enabled = enabled,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Delete")
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordDetailsDialog(
+    info: PasswordRecordInfo,
+    canManage: Boolean,
+    onDismiss: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    PasswordDialogShell(
+        title = "Record Details",
+        busy = false,
+        onDismiss = onDismiss
+    ) {
+        Text(
+            text = info.displayTitle,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Medium
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        DetailRow("Name", info.displayTitle)
+        DetailRow("Name length", "${info.displayName.toByteArray(Charsets.UTF_8).size} B")
+        DetailRow("Record format", "v${PasswordVaultLimits.RECORD_FORMAT_VERSION} encrypted")
+        DetailRow("Encrypted record size", "${info.record.rawRecord.size} B")
+        DetailRow("Ciphertext size", "${info.record.ciphertext.size} B")
+        DetailRow("Nonce size", "${info.record.nonce.size} B")
+        DetailRow("Auth tag size", "${info.record.tag.size} B")
+        if (info.unmanageableReason != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = info.unmanageableReason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "Encrypted contents are opaque to the App. No password is decrypted, fetched or displayed.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (canManage) {
+                OutlinedButton(
+                    onClick = onEdit,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Edit")
+                }
+                OutlinedButton(
+                    onClick = onDelete,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Delete")
+                }
+            }
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Close")
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
