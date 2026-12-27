@@ -11,39 +11,6 @@ import org.junit.Test
 class PasswordVaultParsersTest {
 
     @Test
-    fun indexAllZeroIsEmpty() {
-        assertEquals(emptyList<Int>(), VaultIndexParser.parse(ByteArray(13)))
-    }
-
-    @Test
-    fun indexReadsIdBoundaries() {
-        val ids = VaultIndexParser.parse(buildIndexBytes(1, 8, 9, 99))
-        assertEquals(listOf(1, 8, 9, 99), ids)
-    }
-
-    @Test
-    fun indexId99UsesByte12Bit2AndHigherBitsAreIgnored() {
-        val bytes = ByteArray(13)
-        bytes[12] = 0b1111_1000.toByte()
-        assertEquals(emptyList<Int>(), VaultIndexParser.parse(bytes))
-
-        bytes[12] = 0b0000_0100.toByte()
-        assertEquals(listOf(99), VaultIndexParser.parse(bytes))
-
-        bytes[12] = 0b1111_1100.toByte()
-        assertEquals(listOf(99), VaultIndexParser.parse(bytes))
-    }
-
-    @Test
-    fun indexRejectsWrongLength() {
-        for (size in listOf(0, 1, 12, 14, 26)) {
-            assertThrows(VaultFormatException::class.java) {
-                VaultIndexParser.parse(ByteArray(size))
-            }
-        }
-    }
-
-    @Test
     fun metaValidAtIterationBounds() {
         for (iterations in listOf(1000L, 1_000_000L)) {
             val raw = buildMetaBytes(iterations = iterations)
@@ -87,28 +54,28 @@ class PasswordVaultParsersTest {
     }
 
     @Test
-    fun recordValidMinAndMaxSizes() {
+    fun recordValidMinAndMaxSizesWithoutId() {
         val minBytes = buildRecordBytes(
-            id = 1,
             name = "a",
             ciphertext = ByteArray(8) { 1 }
         )
-        assertEquals(42, minBytes.size)
-        val minRecord = VaultRecordParser.parse(minBytes, 1)
-        assertEquals(1, minRecord.id)
+        assertEquals(41, minBytes.size)
+        assertEquals(PasswordVaultLimits.RECORD_MIN_LENGTH, minBytes.size)
+        val minRecord = VaultRecordParser.parse(minBytes)
         assertEquals("a", minRecord.name)
+        assertEquals(12, minRecord.nonce.size)
         assertEquals(8, minRecord.ciphertext.size)
+        assertEquals(16, minRecord.tag.size)
         assertArrayEquals(minBytes, minRecord.rawRecord)
 
-        val maxName = "N".repeat(24)
+        val maxName = "N".repeat(15)
         val maxBytes = buildRecordBytes(
-            id = 99,
             name = maxName,
             ciphertext = ByteArray(64) { 2 }
         )
-        assertEquals(121, maxBytes.size)
-        val maxRecord = VaultRecordParser.parse(maxBytes, 99)
-        assertEquals(99, maxRecord.id)
+        assertEquals(111, maxBytes.size)
+        assertEquals(PasswordVaultLimits.RECORD_MAX_LENGTH, maxBytes.size)
+        val maxRecord = VaultRecordParser.parse(maxBytes)
         assertEquals(maxName, maxRecord.name)
         assertEquals(12, maxRecord.nonce.size)
         assertEquals(64, maxRecord.ciphertext.size)
@@ -117,69 +84,88 @@ class PasswordVaultParsersTest {
     }
 
     @Test
+    fun recordValidNamesPreserveCaseAndInternalSpaces() {
+        for (name in listOf("a", "A".repeat(15), "Wifi Key", "My  Key", "MiXeD", "a b~")) {
+            val raw = buildRecordBytes(name = name)
+            val record = VaultRecordParser.parse(raw)
+            assertEquals(name, record.name)
+            assertArrayEquals(raw, record.rawRecord)
+        }
+    }
+
+    @Test
+    fun recordRejectsLegacyV2AndOtherVersions() {
+        val legacy = buildLegacyV2Blob(name = "Wifi")
+        val legacyError = assertThrows(VaultFormatException::class.java) {
+            VaultRecordParser.parse(legacy)
+        }
+        assertTrue(legacyError.message!!.contains("version"))
+
+        for (version in listOf(0, 1, 2, 4, 255)) {
+            val error = assertThrows(VaultFormatException::class.java) {
+                VaultRecordParser.parse(buildRecordBytes(name = "Wifi", version = version))
+            }
+            assertTrue("version=$version", error.message!!.contains("version"))
+        }
+    }
+
+    @Test
     fun recordRejectsMalformedBlobs() {
-        // Wrong magic/version.
+        // Wrong magic.
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(magic = "PX"), 1)
+            VaultRecordParser.parse(buildRecordBytes(magic = "PX"))
         }
+        // Name length 0 and > 15.
+        val zeroName = buildRecordBytes().also { it[3] = 0 }
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(version = 1), 1)
+            VaultRecordParser.parse(zeroName)
         }
-        // ID mismatch.
+        val longName = buildRecordBytes(name = "N".repeat(16))
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(id = 2), 1)
+            VaultRecordParser.parse(longName)
         }
-        // Invalid record ids.
-        assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(id = 0), 0)
-        }
-        assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(id = 100), 100)
-        }
-        // Name length 0 and > 24.
-        val zeroName = buildRecordBytes().also { it[4] = 0 }
-        assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(zeroName, 1)
-        }
-        val longName = buildRecordBytes().also { it[4] = 25 }
-        assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(longName, 1)
-        }
-        // Non-printable name bytes (0x1F and 0x7F).
-        for (badByte in listOf(0x1F, 0x7F)) {
-            val badName = buildRecordBytes(name = "Ab").also { it[5] = badByte.toByte() }
+        // Non-printable and non-ASCII name bytes (0x1F, 0x7F, 0x80).
+        for (badByte in listOf(0x1F, 0x7F, 0x80)) {
+            val badName = buildRecordBytes(name = "Ab").also { it[4] = badByte.toByte() }
             assertThrows(VaultFormatException::class.java) {
-                VaultRecordParser.parse(badName, 1)
+                VaultRecordParser.parse(badName)
             }
         }
-        // Ciphertext below 8 and above 64 (forced via total length).
+        // Untrimmed names, whitespace-only names and reserved meta variants.
+        for (badName in listOf(
+            " a", "a ", "  a  ", " ", "meta", "Meta", "META", "mEtA", " meta", "meta "
+        )) {
+            assertThrows("name='$badName'", VaultFormatException::class.java) {
+                VaultRecordParser.parse(buildRecordBytes(name = badName))
+            }
+        }
+        // Ciphertext below 8 and above 64 bytes by total-length bounds.
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(ciphertext = ByteArray(7)), 1)
+            VaultRecordParser.parse(buildRecordBytes(ciphertext = ByteArray(7)))
         }
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(buildRecordBytes(ciphertext = ByteArray(65)), 1)
+            VaultRecordParser.parse(buildRecordBytes(ciphertext = ByteArray(65)))
         }
-        // Truncation of an otherwise valid record.
+        // Truncated record (also drops below the minimum size).
         val validMin = buildRecordBytes()
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(validMin.copyOf(validMin.size - 1), 1)
+            VaultRecordParser.parse(validMin.copyOf(validMin.size - 1))
         }
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(ByteArray(0), 1)
+            VaultRecordParser.parse(ByteArray(0))
         }
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(ByteArray(41), 1)
+            VaultRecordParser.parse(ByteArray(40))
         }
         // Trailing byte past the maximum size.
         val maxRecord = buildRecordBytes(
-            id = 99,
-            name = "N".repeat(24),
+            name = "N".repeat(15),
             ciphertext = ByteArray(64) { 2 }
         )
         val trailing = maxRecord + byteArrayOf(0)
-        assertEquals(122, trailing.size)
+        assertEquals(112, trailing.size)
         assertThrows(VaultFormatException::class.java) {
-            VaultRecordParser.parse(trailing, 99)
+            VaultRecordParser.parse(trailing)
         }
     }
 
@@ -188,11 +174,13 @@ class PasswordVaultParsersTest {
         val nonce = ByteArray(12) { (it + 1).toByte() }
         val ciphertext = ByteArray(10) { (it + 100).toByte() }
         val tag = ByteArray(16) { (it + 200).toByte() }
-        val raw = buildRecordBytes(id = 7, name = "Hello", nonce = nonce, ciphertext = ciphertext, tag = tag)
-        val record = VaultRecordParser.parse(raw, 7)
+        val raw = buildRecordBytes(name = "Hello", nonce = nonce, ciphertext = ciphertext, tag = tag)
+        val record = VaultRecordParser.parse(raw)
         assertArrayEquals(nonce, record.nonce)
         assertArrayEquals(ciphertext, record.ciphertext)
         assertArrayEquals(tag, record.tag)
         assertTrue(record.rawRecord.contentEquals(raw))
+        assertEquals(record, VaultRecordParser.parse(raw.copyOf()))
+        assertEquals(record.hashCode(), VaultRecordParser.parse(raw.copyOf()).hashCode())
     }
 }

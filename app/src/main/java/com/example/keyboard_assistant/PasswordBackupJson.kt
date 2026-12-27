@@ -23,7 +23,7 @@ fun interface Base64TextEncoder {
  */
 object PasswordBackupJson {
     const val FORMAT = "esp32_keyboard_password_backup"
-    const val VERSION = 1
+    const val VERSION = 2
 
     fun build(
         vaultMeta: VaultMeta,
@@ -47,7 +47,6 @@ object PasswordBackupJson {
             builder.append("  \"records\": [\n")
             records.forEachIndexed { index, record ->
                 builder.append("    {\n")
-                builder.append("      \"id\": ").append(record.id).append(",\n")
                 builder.append("      \"name\": \"").append(escape(record.name)).append("\",\n")
                 builder.append("      \"nonce\": \"")
                     .append(escape(base64.encode(record.nonce)))

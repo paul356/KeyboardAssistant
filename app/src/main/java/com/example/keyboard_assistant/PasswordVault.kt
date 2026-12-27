@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.example.keyboard_assistant
 
+import java.io.ByteArrayOutputStream
+
 /**
  * Wire-format limits for the ESP32 keyboard password backup characteristics.
  * These are pure Kotlin constants so the codecs are testable on the JVM.
  */
 object PasswordVaultLimits {
-    const val INDEX_LENGTH = 13
     const val META_LENGTH = 84
-    const val RECORD_MIN_LENGTH = 42
-    const val RECORD_MAX_LENGTH = 121
-    const val ID_MIN = 1
-    const val ID_MAX = 99
     const val META_FORMAT_VERSION = 1
-    const val RECORD_FORMAT_VERSION = 2
+    const val RECORD_FORMAT_VERSION = 3
+    const val RECORD_HEADER_LENGTH = 4
     const val MIN_ITERATIONS = 1000L
     const val MAX_ITERATIONS = 1_000_000L
     const val SALT_LENGTH = 16
@@ -23,15 +21,27 @@ object PasswordVaultLimits {
     const val TAG_LENGTH = 16
     const val NONCE_LENGTH = 12
     const val NAME_MIN_LENGTH = 1
-    const val NAME_MAX_LENGTH = 24
+    const val NAME_MAX_LENGTH = 15
     const val CIPHERTEXT_MIN_LENGTH = 8
     const val CIPHERTEXT_MAX_LENGTH = 64
+
+    // v3 record: "PR" + version + name_len + name + nonce + ciphertext + tag.
+    const val RECORD_MIN_LENGTH =
+        RECORD_HEADER_LENGTH + NAME_MIN_LENGTH + NONCE_LENGTH +
+            CIPHERTEXT_MIN_LENGTH + TAG_LENGTH
+    const val RECORD_MAX_LENGTH =
+        RECORD_HEADER_LENGTH + NAME_MAX_LENGTH + NONCE_LENGTH +
+            CIPHERTEXT_MAX_LENGTH + TAG_LENGTH
+
+    // Transport safety bounds for the streamed name-list blob, not a record count limit.
+    const val NAME_LIST_MAX_LENGTH = 16 * 1024
+    const val NAME_LIST_MAX_ENTRIES = 1024
 }
 
 class VaultFormatException(message: String) : Exception(message)
 
 /**
- * Parsed vault metadata blob (selector 0).
+ * Parsed vault metadata blob (kind 0).
  * The raw 84-byte blob is preserved verbatim for backup export.
  */
 data class VaultMeta(
@@ -68,11 +78,11 @@ data class VaultMeta(
 }
 
 /**
- * Parsed v2 record blob. The ciphertext is opaque AES-GCM output; this class
- * never attempts to decrypt it. The raw blob is preserved verbatim for export.
+ * Parsed v3 record blob, identified by its trimmed plaintext name.
+ * The ciphertext is opaque AES-GCM output; this class never attempts to
+ * decrypt it. The raw blob is preserved verbatim for export.
  */
 data class VaultRecord(
-    val id: Int,
     val name: String,
     val nonce: ByteArray,
     val ciphertext: ByteArray,
@@ -82,8 +92,7 @@ data class VaultRecord(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is VaultRecord) return false
-        return id == other.id &&
-            name == other.name &&
+        return name == other.name &&
             nonce.contentEquals(other.nonce) &&
             ciphertext.contentEquals(other.ciphertext) &&
             tag.contentEquals(other.tag) &&
@@ -91,35 +100,12 @@ data class VaultRecord(
     }
 
     override fun hashCode(): Int {
-        var result = id
-        result = 31 * result + name.hashCode()
+        var result = name.hashCode()
         result = 31 * result + nonce.contentHashCode()
         result = 31 * result + ciphertext.contentHashCode()
         result = 31 * result + tag.contentHashCode()
         result = 31 * result + rawRecord.contentHashCode()
         return result
-    }
-}
-
-/**
- * Parses the 13-byte index bitmask: bit (id - 1) represents ID 1..99.
- * Bits 99 and above (byte 12, bits 3..7) are ignored.
- */
-object VaultIndexParser {
-    fun parse(bytes: ByteArray): List<Int> {
-        if (bytes.size != PasswordVaultLimits.INDEX_LENGTH) {
-            throw VaultFormatException("Invalid vault index length: ${bytes.size}")
-        }
-        val ids = ArrayList<Int>()
-        for (id in PasswordVaultLimits.ID_MIN..PasswordVaultLimits.ID_MAX) {
-            val bitIndex = id - 1
-            val byteIndex = bitIndex / 8
-            val bit = bitIndex % 8
-            if (((bytes[byteIndex].toInt() shr bit) and 1) == 1) {
-                ids.add(id)
-            }
-        }
-        return ids
     }
 }
 
@@ -170,16 +156,14 @@ object VaultMetaParser {
 }
 
 /**
- * Parses a v2 record blob:
- * [0..1]="PR", [2]=version(2), [3]=record id, [4]=name length (1..24),
- * [5..5+nameLen-1]=printable ASCII name, then 12-byte nonce, ciphertext (8..64),
- * and 16-byte tag. The total length must match exactly.
+ * Parses a v3 record blob:
+ * [0..1]="PR", [2]=version(3), [3]=name length (1..15),
+ * [4..4+nameLen-1]=trimmed printable ASCII name (not reserved `meta`),
+ * then 12-byte nonce, ciphertext (8..64), and 16-byte tag.
+ * The total length must match exactly; there is no numeric record ID.
  */
 object VaultRecordParser {
-    fun parse(bytes: ByteArray, expectedId: Int): VaultRecord {
-        if (expectedId !in PasswordVaultLimits.ID_MIN..PasswordVaultLimits.ID_MAX) {
-            throw VaultFormatException("Invalid expected record id: $expectedId")
-        }
+    fun parse(bytes: ByteArray): VaultRecord {
         if (bytes.size < PasswordVaultLimits.RECORD_MIN_LENGTH ||
             bytes.size > PasswordVaultLimits.RECORD_MAX_LENGTH
         ) {
@@ -192,22 +176,28 @@ object VaultRecordParser {
         if (version != PasswordVaultLimits.RECORD_FORMAT_VERSION) {
             throw VaultFormatException("Unsupported record version: $version")
         }
-        val id = bytes[3].toInt() and 0xFF
-        if (id != expectedId) {
-            throw VaultFormatException("Record id mismatch: expected $expectedId, found $id")
-        }
-        val nameLength = bytes[4].toInt() and 0xFF
-        if (nameLength !in PasswordVaultLimits.NAME_MIN_LENGTH..PasswordVaultLimits.NAME_MAX_LENGTH) {
+        val nameLength = bytes[3].toInt() and 0xFF
+        if (nameLength !in PasswordVaultLimits.NAME_MIN_LENGTH..
+            PasswordVaultLimits.NAME_MAX_LENGTH
+        ) {
             throw VaultFormatException("Invalid record name length: $nameLength")
         }
-        val headerLength = 5 + nameLength
+        val headerLength = PasswordVaultLimits.RECORD_HEADER_LENGTH + nameLength
         val nameChars = CharArray(nameLength)
         for (i in 0 until nameLength) {
-            val value = bytes[5 + i].toInt() and 0xFF
+            val value = bytes[PasswordVaultLimits.RECORD_HEADER_LENGTH + i].toInt() and 0xFF
             if (value !in 0x20..0x7E) {
                 throw VaultFormatException("Record name contains non-printable byte")
             }
             nameChars[i] = value.toChar()
+        }
+        val name = String(nameChars)
+        if (PasswordNameRules.trimAsciiSpaces(name) != name) {
+            throw VaultFormatException("Record name must not have leading or trailing spaces")
+        }
+        val validation = PasswordNameRules.validate(name)
+        if (validation is PasswordNameValidation.Invalid) {
+            throw VaultFormatException("Invalid record name: ${validation.error.message}")
         }
         val remaining = bytes.size - headerLength
         val minimumRemaining = PasswordVaultLimits.NONCE_LENGTH +
@@ -235,12 +225,114 @@ object VaultRecordParser {
             throw VaultFormatException("Record length mismatch")
         }
         return VaultRecord(
-            id = id,
-            name = String(nameChars),
+            name = name,
             nonce = bytes.copyOfRange(nonceStart, ciphertextStart),
             ciphertext = bytes.copyOfRange(ciphertextStart, tagStart),
             tag = bytes.copyOfRange(tagStart, end),
             rawRecord = bytes.copyOf()
         )
+    }
+}
+
+/**
+ * Parses the streamed name-list blob (kind 1): concatenated
+ * `[name_len (1 byte)][name bytes 1..15]` entries with no count prefix,
+ * sorted strictly ascending by canonical ASCII-case-insensitive name.
+ */
+object VaultNameListParser {
+    private fun validateStoredName(name: String) {
+        if (PasswordNameRules.trimAsciiSpaces(name) != name) {
+            throw VaultFormatException("Name-list entry has leading or trailing spaces")
+        }
+        val validation = PasswordNameRules.validate(name)
+        if (validation is PasswordNameValidation.Invalid) {
+            throw VaultFormatException("Invalid name-list entry: ${validation.error.message}")
+        }
+    }
+
+    private fun requireSortedAfter(
+        previousCanonical: String?,
+        canonical: String
+    ) {
+        if (previousCanonical != null && canonical <= previousCanonical) {
+            throw VaultFormatException("Name list is not in strictly ascending canonical order")
+        }
+    }
+
+    fun parse(bytes: ByteArray): List<String> {
+        if (bytes.size > PasswordVaultLimits.NAME_LIST_MAX_LENGTH) {
+            throw VaultFormatException(
+                "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_LENGTH} bytes: ${bytes.size}"
+            )
+        }
+        val names = ArrayList<String>()
+        var offset = 0
+        var previousCanonical: String? = null
+        while (offset < bytes.size) {
+            if (names.size >= PasswordVaultLimits.NAME_LIST_MAX_ENTRIES) {
+                throw VaultFormatException(
+                    "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_ENTRIES} entries"
+                )
+            }
+            val length = bytes[offset].toInt() and 0xFF
+            offset++
+            if (length !in PasswordVaultLimits.NAME_MIN_LENGTH..
+                PasswordVaultLimits.NAME_MAX_LENGTH
+            ) {
+                throw VaultFormatException("Invalid name-list entry length: $length")
+            }
+            if (offset + length > bytes.size) {
+                throw VaultFormatException("Truncated name-list entry")
+            }
+            val chars = CharArray(length)
+            for (i in 0 until length) {
+                val value = bytes[offset + i].toInt() and 0xFF
+                if (value !in 0x20..0x7E) {
+                    throw VaultFormatException("Name-list entry contains non-printable byte")
+                }
+                chars[i] = value.toChar()
+            }
+            offset += length
+            val name = String(chars)
+            validateStoredName(name)
+            val canonical = PasswordNameRules.canonicalize(name)
+            requireSortedAfter(previousCanonical, canonical)
+            previousCanonical = canonical
+            names.add(name)
+        }
+        return names
+    }
+
+    /** Encodes names in canonical order; used by tests and test fixtures. */
+    fun encode(names: List<String>): ByteArray {
+        val out = ByteArrayOutputStream()
+        var previousCanonical: String? = null
+        var entries = 0
+        for (name in names) {
+            if (entries >= PasswordVaultLimits.NAME_LIST_MAX_ENTRIES) {
+                throw VaultFormatException(
+                    "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_ENTRIES} entries"
+                )
+            }
+            validateStoredName(name)
+            val canonical = PasswordNameRules.canonicalize(name)
+            requireSortedAfter(previousCanonical, canonical)
+            previousCanonical = canonical
+            val nameBytes = name.toByteArray(Charsets.UTF_8)
+            if (nameBytes.size !in PasswordVaultLimits.NAME_MIN_LENGTH..
+                PasswordVaultLimits.NAME_MAX_LENGTH
+            ) {
+                throw VaultFormatException("Invalid name-list entry length: ${nameBytes.size}")
+            }
+            out.write(nameBytes.size)
+            out.write(nameBytes)
+            entries++
+            if (out.size() > PasswordVaultLimits.NAME_LIST_MAX_LENGTH) {
+                throw VaultFormatException(
+                    "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_LENGTH} bytes"
+                )
+            }
+        }
+        return out.toByteArray()
     }
 }

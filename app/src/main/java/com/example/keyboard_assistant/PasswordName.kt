@@ -119,7 +119,6 @@ object PasswordNameRules {
 
 /**
  * UI/action view of a parsed vault record keyed by its trimmed plaintext name.
- * The storage id remains available on [record] only for raw backup export.
  */
 data class PasswordRecordInfo(
     val record: VaultRecord,

@@ -33,20 +33,45 @@ internal fun buildMetaBytes(
 }
 
 internal fun buildRecordBytes(
-    id: Int = 1,
     name: String = "Wifi",
     nonce: ByteArray = ByteArray(12) { (it + 0x11).toByte() },
     ciphertext: ByteArray = ByteArray(8) { (it + 0x22).toByte() },
     tag: ByteArray = ByteArray(16) { (it + 0x33).toByte() },
     magic: String = "PR",
-    version: Int = 2
+    version: Int = 3
 ): ByteArray {
-    val nameBytes = name.toByteArray(Charsets.US_ASCII)
-    val out = ByteArray(5 + nameBytes.size + nonce.size + ciphertext.size + tag.size)
+    val nameBytes = name.toByteArray(Charsets.UTF_8)
+    val out = ByteArray(4 + nameBytes.size + nonce.size + ciphertext.size + tag.size)
     out[0] = magic[0].code.toByte()
     out[1] = magic[1].code.toByte()
     out[2] = version.toByte()
-    out[3] = id.toByte()
+    out[3] = nameBytes.size.toByte()
+    System.arraycopy(nameBytes, 0, out, 4, nameBytes.size)
+    var pos = 4 + nameBytes.size
+    System.arraycopy(nonce, 0, out, pos, nonce.size)
+    pos += nonce.size
+    System.arraycopy(ciphertext, 0, out, pos, ciphertext.size)
+    pos += ciphertext.size
+    System.arraycopy(tag, 0, out, pos, tag.size)
+    return out
+}
+
+/**
+ * Builds a legacy v2-format blob for rejection tests. This is intentionally not
+ * a supported record: v2 had a slot byte after the version and is never parsed.
+ */
+internal fun buildLegacyV2Blob(
+    name: String = "Wifi",
+    nonce: ByteArray = ByteArray(12) { (it + 0x11).toByte() },
+    ciphertext: ByteArray = ByteArray(8) { (it + 0x22).toByte() },
+    tag: ByteArray = ByteArray(16) { (it + 0x33).toByte() }
+): ByteArray {
+    val nameBytes = name.toByteArray(Charsets.UTF_8)
+    val out = ByteArray(5 + nameBytes.size + nonce.size + ciphertext.size + tag.size)
+    out[0] = 'P'.code.toByte()
+    out[1] = 'R'.code.toByte()
+    out[2] = 2
+    out[3] = 0x01
     out[4] = nameBytes.size.toByte()
     System.arraycopy(nameBytes, 0, out, 5, nameBytes.size)
     var pos = 5 + nameBytes.size
@@ -58,29 +83,25 @@ internal fun buildRecordBytes(
     return out
 }
 
-internal fun buildIndexBytes(vararg ids: Int): ByteArray {
-    val out = ByteArray(PasswordVaultLimits.INDEX_LENGTH)
-    for (id in ids) {
-        require(id in PasswordVaultLimits.ID_MIN..PasswordVaultLimits.ID_MAX)
-        val bitIndex = id - 1
-        val byteIndex = bitIndex / 8
-        val bit = bitIndex % 8
-        out[byteIndex] = (out[byteIndex].toInt() or (1 shl bit)).toByte()
-    }
-    return out
-}
-
 internal fun buildValidMeta(): VaultMeta = VaultMetaParser.parse(buildMetaBytes())
 
 internal fun buildValidRecord(
-    id: Int = 1,
     name: String = "Wifi",
     ciphertextLength: Int = 8
 ): VaultRecord = VaultRecordParser.parse(
     buildRecordBytes(
-        id = id,
         name = name,
         ciphertext = ByteArray(ciphertextLength) { (it + 0x22).toByte() }
-    ),
-    id
+    )
 )
+
+/** Builds a record instance directly for UI-analysis tests with invalid legacy names. */
+internal fun buildRawVaultRecord(name: String): VaultRecord = VaultRecord(
+    name = name,
+    nonce = ByteArray(12),
+    ciphertext = ByteArray(8),
+    tag = ByteArray(16),
+    rawRecord = ByteArray(0)
+)
+
+internal fun buildNameListBytes(names: List<String>): ByteArray = VaultNameListParser.encode(names)

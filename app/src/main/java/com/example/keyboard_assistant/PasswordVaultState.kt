@@ -24,7 +24,7 @@ sealed interface PasswordsUiState {
     data class Records(
         val meta: VaultMeta,
         val records: List<VaultRecord>,
-        val corruptCount: Int
+        val corruptNames: List<String>
     ) : PasswordsUiState
     data class Error(val message: String) : PasswordsUiState
 }
@@ -54,7 +54,7 @@ object PasswordVaultStateReducer {
             is VaultReadResult.Records -> PasswordsUiState.Records(
                 meta = result.meta,
                 records = result.records,
-                corruptCount = result.corruptIds.size
+                corruptNames = result.corruptNames
             )
             is VaultReadResult.Error -> PasswordsUiState.Error(result.message)
             is VaultReadResult.Cancelled -> PasswordsUiState.Error(result.message)

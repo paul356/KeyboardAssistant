@@ -37,7 +37,7 @@ class PasswordVaultStateReducerTest {
                 "Connected"
             )
         )
-        val records = PasswordsUiState.Records(meta, listOf(buildValidRecord()), corruptCount = 1)
+        val records = PasswordsUiState.Records(meta, listOf(buildValidRecord()), corruptNames = listOf("Bad"))
         assertEquals(
             records,
             PasswordVaultStateReducer.onConnectionState(records, PasswordConnectionPhase.CONNECTED, "Connected")
@@ -72,11 +72,14 @@ class PasswordVaultStateReducerTest {
             PasswordsUiState.Empty(meta),
             PasswordVaultStateReducer.fromVaultResult(VaultReadResult.Empty(meta))
         )
-        val records = listOf(buildValidRecord(id = 1), buildValidRecord(id = 2, name = "Mail"))
+        val records = listOf(buildValidRecord(), buildValidRecord(name = "Mail"))
         val mapped = PasswordVaultStateReducer.fromVaultResult(
-            VaultReadResult.Records(meta, records, corruptIds = listOf(3, 4))
+            VaultReadResult.Records(meta, records, corruptNames = listOf("Bad One", "Bad Two"))
         )
-        assertEquals(PasswordsUiState.Records(meta, records, corruptCount = 2), mapped)
+        assertEquals(
+            PasswordsUiState.Records(meta, records, corruptNames = listOf("Bad One", "Bad Two")),
+            mapped
+        )
         assertEquals(
             PasswordsUiState.Error("meta corrupt"),
             PasswordVaultStateReducer.fromVaultResult(VaultReadResult.Error("meta corrupt"))
@@ -96,18 +99,39 @@ class PasswordVaultStateReducerTest {
             PasswordsUiState.Unsupported to Pair(false, false),
             PasswordsUiState.Uninitialized to Pair(true, false),
             PasswordsUiState.Empty(meta) to Pair(true, true),
-            PasswordsUiState.Records(meta, listOf(buildValidRecord()), corruptCount = 0) to Pair(true, true),
+            PasswordsUiState.Records(meta, listOf(buildValidRecord()), corruptNames = emptyList()) to Pair(true, true),
             PasswordsUiState.Error("failed") to Pair(true, false)
         )
         for ((state, expected) in states) {
             assertEquals("refresh $state", expected.first, PasswordVaultStateReducer.canRefresh(state))
             assertEquals("export $state", expected.second, PasswordVaultStateReducer.canExport(state))
         }
-        // Corrupt count alone does not block export when metadata is valid.
+        // Corrupt name list alone does not block export when metadata is valid.
         assertTrue(
             PasswordVaultStateReducer.canExport(
-                PasswordsUiState.Records(meta, emptyList(), corruptCount = 4)
+                PasswordsUiState.Records(meta, emptyList(), corruptNames = listOf("a", "b", "c", "d"))
             )
         )
+    }
+
+    @Test
+    fun recordAndStateModelsUseNamesOnlyWithoutNumericIdFields() {
+        fun instanceFields(type: Class<*>): Set<String> = type.declaredFields
+            .filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+            .map { it.name }
+            .toSet()
+
+        val recordFields = instanceFields(VaultRecord::class.java)
+        assertFalse("id" in recordFields)
+        assertEquals(
+            setOf("name", "nonce", "ciphertext", "tag", "rawRecord"),
+            recordFields
+        )
+        val infoFields = instanceFields(PasswordRecordInfo::class.java)
+        assertFalse("id" in infoFields)
+        val stateFields = instanceFields(PasswordsUiState.Records::class.java)
+        assertFalse("id" in stateFields)
+        assertFalse("corruptIds" in stateFields)
+        assertEquals(setOf("meta", "records", "corruptNames"), stateFields)
     }
 }
