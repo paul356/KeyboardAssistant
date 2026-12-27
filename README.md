@@ -54,7 +54,7 @@ case-insensitively for uniqueness while preserving display case. The name
 `meta` is reserved in every case/space variant. Duplicate Add or rename results
 are rejected without modifying the vault, and the App does not silently pick
 between duplicate rows. Records with missing, oversized or malformed blobs are
-skipped and reported by name.
+skipped and tracked by name internally; the UI shows how many were skipped.
 
 ### Setup, Add, Edit and Delete
 
@@ -123,10 +123,15 @@ supported.
 ### Firmware requirement
 
 The Passwords tab requires backup-aware firmware exposing `0xE101`/`0xE102`
-with the kind/name-list record protocol. Older firmware that lacks these
-characteristics or uses a different backup payload format is shown as firmware
-unsupported; no backward compatibility or migration is provided. Managing the
-vault (setup/add/edit/delete) additionally requires firmware exposing
+with the kind/name-list record protocol. Older firmware is detected only by
+missing `E101`/`E102` characteristics or legacy record-shaped payloads
+(`PR`/`PM`), which map to firmware unsupported. Because the old index
+characteristic is never probed or used, detection is inherently limited: an
+older empty vault or an older vault without the selected legacy record can
+produce an empty name list and valid metadata, resembling an initialized empty
+new-protocol vault. No data corruption or wrong-record display occurs, and no
+backward compatibility or migration is provided. Managing the vault
+(setup/add/edit/delete) additionally requires firmware exposing
 `0xE104`/`0xE105` and handling the authenticated name-keyed management commands.
 The Keyboard and Macros tabs continue to work normally either way.
 

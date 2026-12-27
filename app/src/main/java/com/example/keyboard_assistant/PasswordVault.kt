@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.example.keyboard_assistant
 
-import java.io.ByteArrayOutputStream
-
 /**
  * Wire-format limits for the ESP32 keyboard password backup characteristics.
  * These are pure Kotlin constants so the codecs are testable on the JVM.
@@ -301,38 +299,5 @@ object VaultNameListParser {
             names.add(name)
         }
         return names
-    }
-
-    /** Encodes names in canonical order; used by tests and test fixtures. */
-    fun encode(names: List<String>): ByteArray {
-        val out = ByteArrayOutputStream()
-        var previousCanonical: String? = null
-        var entries = 0
-        for (name in names) {
-            if (entries >= PasswordVaultLimits.NAME_LIST_MAX_ENTRIES) {
-                throw VaultFormatException(
-                    "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_ENTRIES} entries"
-                )
-            }
-            validateStoredName(name)
-            val canonical = PasswordNameRules.canonicalize(name)
-            requireSortedAfter(previousCanonical, canonical)
-            previousCanonical = canonical
-            val nameBytes = name.toByteArray(Charsets.UTF_8)
-            if (nameBytes.size !in PasswordVaultLimits.NAME_MIN_LENGTH..
-                PasswordVaultLimits.NAME_MAX_LENGTH
-            ) {
-                throw VaultFormatException("Invalid name-list entry length: ${nameBytes.size}")
-            }
-            out.write(nameBytes.size)
-            out.write(nameBytes)
-            entries++
-            if (out.size() > PasswordVaultLimits.NAME_LIST_MAX_LENGTH) {
-                throw VaultFormatException(
-                    "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_LENGTH} bytes"
-                )
-            }
-        }
-        return out.toByteArray()
     }
 }

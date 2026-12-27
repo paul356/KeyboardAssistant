@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.example.keyboard_assistant
 
+import java.io.ByteArrayOutputStream
+
 internal fun buildMetaBytes(
     iterations: Long = 1000L,
     magic: String = "PM",
@@ -104,4 +106,42 @@ internal fun buildRawVaultRecord(name: String): VaultRecord = VaultRecord(
     rawRecord = ByteArray(0)
 )
 
-internal fun buildNameListBytes(names: List<String>): ByteArray = VaultNameListParser.encode(names)
+internal fun buildNameListBytes(names: List<String>): ByteArray {
+    val out = ByteArrayOutputStream()
+    var previousCanonical: String? = null
+    var entries = 0
+    for (name in names) {
+        if (entries >= PasswordVaultLimits.NAME_LIST_MAX_ENTRIES) {
+            throw VaultFormatException(
+                "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_ENTRIES} entries"
+            )
+        }
+        if (PasswordNameRules.trimAsciiSpaces(name) != name) {
+            throw VaultFormatException("Name-list entry has leading or trailing spaces")
+        }
+        val validation = PasswordNameRules.validate(name)
+        if (validation is PasswordNameValidation.Invalid) {
+            throw VaultFormatException("Invalid name-list entry: ${validation.error.message}")
+        }
+        val canonical = PasswordNameRules.canonicalize(name)
+        if (previousCanonical != null && canonical <= previousCanonical) {
+            throw VaultFormatException("Name list is not in strictly ascending canonical order")
+        }
+        previousCanonical = canonical
+        val nameBytes = name.toByteArray(Charsets.UTF_8)
+        if (nameBytes.size !in PasswordVaultLimits.NAME_MIN_LENGTH..
+            PasswordVaultLimits.NAME_MAX_LENGTH
+        ) {
+            throw VaultFormatException("Invalid name-list entry length: ${nameBytes.size}")
+        }
+        out.write(nameBytes.size)
+        out.write(nameBytes)
+        entries++
+        if (out.size() > PasswordVaultLimits.NAME_LIST_MAX_LENGTH) {
+            throw VaultFormatException(
+                "Name list exceeds ${PasswordVaultLimits.NAME_LIST_MAX_LENGTH} bytes"
+            )
+        }
+    }
+    return out.toByteArray()
+}

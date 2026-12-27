@@ -24,13 +24,13 @@ class VaultNameListParserTest {
     @Test
     fun emptyBlobParsesToEmptyListAndEncodesEmpty() {
         assertEquals(emptyList<String>(), VaultNameListParser.parse(ByteArray(0)))
-        assertArrayEquals(ByteArray(0), VaultNameListParser.encode(emptyList()))
+        assertArrayEquals(ByteArray(0), buildNameListBytes(emptyList()))
     }
 
     @Test
     fun parsesLengthPrefixedEntriesInCanonicalOrder() {
         val names = listOf("Alpha", "beta", "Gamma")
-        val encoded = VaultNameListParser.encode(names)
+        val encoded = buildNameListBytes(names)
         assertArrayEquals(concatEntries("Alpha", "beta", "Gamma"), encoded)
         assertEquals(names, VaultNameListParser.parse(encoded))
     }
@@ -38,7 +38,7 @@ class VaultNameListParserTest {
     @Test
     fun internalSpacesAreSignificantForOrderingAndRoundTrip() {
         val names = listOf("a  b", "a b")
-        val encoded = VaultNameListParser.encode(names)
+        val encoded = buildNameListBytes(names)
         assertEquals(names, VaultNameListParser.parse(encoded))
         assertEquals(names, VaultNameListParser.parse(concatEntries("a  b", "a b")))
     }
@@ -46,7 +46,7 @@ class VaultNameListParserTest {
     @Test
     fun oneAndFifteenByteNamesRoundTrip() {
         val names = listOf("a", "N".repeat(15))
-        val encoded = VaultNameListParser.encode(names)
+        val encoded = buildNameListBytes(names)
         assertEquals(1 + 1 + 1 + 15, encoded.size)
         assertEquals(names, VaultNameListParser.parse(encoded))
     }
@@ -97,7 +97,7 @@ class VaultNameListParserTest {
     @Test
     fun parsesMoreThanNinetyNineNames() {
         val names = (0 until 120).map { "key" + it.toString().padStart(3, '0') }
-        val encoded = VaultNameListParser.encode(names)
+        val encoded = buildNameListBytes(names)
         assertEquals(120 * (1 + 6), encoded.size)
         val parsed = VaultNameListParser.parse(encoded)
         assertEquals(120, parsed.size)
@@ -126,7 +126,7 @@ class VaultNameListParserTest {
             VaultNameListParser.parse(bytes)
         }
         assertThrows(VaultFormatException::class.java) {
-            VaultNameListParser.encode(names)
+            buildNameListBytes(names)
         }
     }
 
@@ -141,7 +141,7 @@ class VaultNameListParserTest {
             listOf("a ")
         )) {
             assertThrows("names=$names", VaultFormatException::class.java) {
-                VaultNameListParser.encode(names)
+                buildNameListBytes(names)
             }
         }
     }
