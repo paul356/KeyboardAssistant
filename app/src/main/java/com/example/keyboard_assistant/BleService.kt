@@ -51,8 +51,7 @@ class BleService(private val context: Context) {
 
     // Password vault characteristic UUIDs (same 0x181C service, all optional)
     private val passwordDataUuid = UUID.fromString("0000e101-0000-1000-8000-00805f9b34fb")   // Encrypted backup data (read-only)
-    private val passwordSelectUuid = UUID.fromString("0000e102-0000-1000-8000-00805f9b34fb") // Backup select/seek (write-only)
-    private val passwordIndexUuid = UUID.fromString("0000e103-0000-1000-8000-00805f9b34fb")  // Backup index bitmask (read-only)
+    private val passwordSelectUuid = UUID.fromString("0000e102-0000-1000-8000-00805f9b34fb") // Backup select by kind/offset/name (write-only)
     private val passwordAdminCommandUuid = UUID.fromString("0000e104-0000-1000-8000-00805f9b34fb") // Admin command (write-only, encrypted)
     private val passwordAdminResultUuid = UUID.fromString("0000e105-0000-1000-8000-00805f9b34fb")  // Admin result (read-only, encrypted)
 
@@ -118,7 +117,6 @@ class BleService(private val context: Context) {
     )
 
     private class PasswordBackupCharacteristics(
-        val index: BluetoothGattCharacteristic,
         val select: BluetoothGattCharacteristic,
         val data: BluetoothGattCharacteristic
     )
@@ -1685,7 +1683,7 @@ class BleService(private val context: Context) {
     // ===== PASSWORD VAULT BACKUP =====
 
     /**
-     * Reads the encrypted password vault backup using E103/E102/E101.
+     * Reads the encrypted password vault backup using E102/E101.
      * Read-only with respect to the vault: only characteristic reads and E102
      * select writes are issued. Never decrypts any blob.
      */
@@ -1733,8 +1731,7 @@ class BleService(private val context: Context) {
     }
 
     private fun isPasswordProtocolReadCharacteristic(uuid: UUID): Boolean {
-        return uuid == passwordIndexUuid ||
-            uuid == passwordDataUuid ||
+        return uuid == passwordDataUuid ||
             uuid == passwordAdminResultUuid
     }
 
@@ -1958,20 +1955,8 @@ class BleService(private val context: Context) {
     }
 
     private inner class GattPasswordBackupTransport : PasswordBackupTransport {
-        override suspend fun readIndex(): ByteArray {
-            val gatt = requirePasswordBackupGatt()
-            val characteristics = requirePasswordBackupCharacteristics(gatt)
-            return performPasswordGattOperation(
-                description = "index read",
-                characteristicUuid = passwordIndexUuid,
-                isWrite = false
-            ) { currentGatt ->
-                currentGatt.readCharacteristic(characteristics.index)
-            }
-        }
-
-        override suspend fun writeSelect(selector: Int, offset: Int) {
-            val payload = PasswordBackupSelectCodec.encode(selector, offset)
+        override suspend fun writeSelect(kind: Int, offset: Int, name: String?) {
+            val payload = PasswordBackupSelectCodec.encode(kind, offset, name)
             val gatt = requirePasswordBackupGatt()
             val characteristics = requirePasswordBackupCharacteristics(gatt)
             performPasswordGattOperation(
@@ -2013,13 +1998,11 @@ class BleService(private val context: Context) {
     private fun requirePasswordBackupCharacteristics(gatt: BluetoothGatt): PasswordBackupCharacteristics {
         val service = gatt.getService(serviceUuid)
             ?: throw PasswordBackupException.Unsupported()
-        val index = service.getCharacteristic(passwordIndexUuid)
-            ?: throw PasswordBackupException.Unsupported()
         val select = service.getCharacteristic(passwordSelectUuid)
             ?: throw PasswordBackupException.Unsupported()
         val data = service.getCharacteristic(passwordDataUuid)
             ?: throw PasswordBackupException.Unsupported()
-        return PasswordBackupCharacteristics(index, select, data)
+        return PasswordBackupCharacteristics(select, data)
     }
 
     private fun isSyncQueueIdle(): Boolean {

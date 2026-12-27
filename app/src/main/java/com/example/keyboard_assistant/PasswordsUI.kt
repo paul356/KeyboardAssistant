@@ -436,8 +436,8 @@ private fun PasswordVaultStatusCard(
                 is PasswordsUiState.Records -> {
                     val countText = "${state.records.size} record${if (state.records.size == 1) "" else "s"}"
                     Text(
-                        text = if (state.corruptCount > 0) {
-                            "$countText loaded · ${state.corruptCount} corrupt/unsupported skipped"
+                        text = if (state.corruptNames.isNotEmpty()) {
+                            "$countText loaded · ${state.corruptNames.size} corrupt/unsupported skipped"
                         } else {
                             "$countText loaded"
                         },

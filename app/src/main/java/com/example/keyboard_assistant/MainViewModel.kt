@@ -1183,8 +1183,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Re-reads the vault index, metadata and encrypted records from the keyboard.
-     * Only valid parsed records are kept; malformed records are counted.
+     * Re-reads the vault name list, metadata and encrypted records from the keyboard.
+     * Only valid parsed records are kept; malformed records are listed by name.
      */
     fun refreshPasswords() {
         if (_passwordManagementState.value.busy) {

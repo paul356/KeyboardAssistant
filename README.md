@@ -19,12 +19,22 @@ The Passwords tab reads the keyboard's encrypted password vault through the
 optional BLE characteristics on the `0x181C` service and, when the firmware
 supports it, manages records keyed by their plaintext name:
 
-- Backup/list characteristics: `0xE103` (13-byte index bitmask), `0xE102`
-  (4-byte select/seek) and `0xE101` (chunked encrypted backup data, read-only).
+- Backup/list characteristics: `0xE102` (`PASSWORD_BACKUP_SELECT`, write-only,
+  variable frame max 19 bytes: kind byte, 16-bit little-endian offset, name
+  length and optional name bytes) and `0xE101` (`PASSWORD_BACKUP_DATA`,
+  read-only, chunked encrypted data for the selected kind/offset). Select kinds
+  are `0` raw vault metadata, `1` streamed name-list and `2` raw record by
+  trimmed plaintext name (1–15 printable ASCII bytes).
+- The name-list blob (kind 1) is a concatenation of `[name_len][name]` entries
+  for every valid encrypted record in canonical ASCII-case-insensitive
+  ascending order, with no count prefix and empty when there are no records;
+  it is read from offset 0 to EOF. Record blobs (kind 2) are version 3 (`PR`,
+  version 3, name length, plaintext name, 12-byte nonce, ciphertext, 16-byte
+  tag) and contain no numeric record ID.
 - Management characteristics: `0xE104` (`PASSWORD_ADMIN_COMMAND`, write-only,
   encrypted; one frame per write) and `0xE105` (`PASSWORD_ADMIN_RESULT`,
   read-only, encrypted; 8-byte result). Management is optional and independent
-  of backup: firmware with only `0xE101`–`0xE103` still lists records and exports
+  of backup: firmware with only `0xE102`/`0xE101` still lists records and exports
   backups, while management actions are disabled with an explanation.
 
 The page shows vault status (disconnected/scanning, loading, firmware unsupported,
@@ -36,14 +46,15 @@ never fetches, displays, logs or stores existing plaintext passwords.
 
 ### Name-keyed records
 
-Records are addressed by their plaintext name at every layer, never by a storage
-ID. Names are trimmed of leading/trailing ASCII spaces, must be 1–15 printable
-ASCII bytes (internal spaces allowed), and are compared ASCII
+Records are addressed by their plaintext name at every layer; the name-list
+blob, record blobs and management commands carry names only, with no numeric
+record ID. Names are trimmed of leading/trailing ASCII spaces, must be 1–15
+printable ASCII bytes (internal spaces allowed), and are compared ASCII
 case-insensitively for uniqueness while preserving display case. The name
 `meta` is reserved in every case/space variant. Duplicate Add or rename results
 are rejected without modifying the vault, and the App does not silently pick
-between duplicate legacy rows. The storage `id` remains only raw metadata inside
-backup export JSON, not an App action key.
+between duplicate rows. Records with missing, oversized or malformed blobs are
+skipped and tracked by name internally; the UI shows how many were skipped.
 
 ### Setup, Add, Edit and Delete
 
@@ -69,8 +80,9 @@ generation requires a nonzero character-set mask and length 8–64; manual mode
 requires an 8–64 no-space printable password. `UPDATE` flags select rename
 (bit 0) and/or replace password (bit 1). Results (`0xE105`) carry a status code
 (OK, INVALID_ARG, BAD_AUTH and LOCKED with remaining lockout seconds when
-nonzero, NOT_FOUND, FULL, NOT_INITIALIZED, ALREADY_INITIALIZED, BUSY, INTERNAL,
-DUPLICATE_NAME, RESERVED_NAME). Commands are serialized, writes are a single
+nonzero, NOT_FOUND, FULL (storage capacity), NOT_INITIALIZED,
+ALREADY_INITIALIZED, BUSY, INTERNAL, DUPLICATE_NAME, RESERVED_NAME). Commands
+are serialized, writes are a single
 attempt and are never automatically retried; an unknown/timeout/cancelled
 outcome requires a successful Refresh before any further management command.
 Failed authentication uses the keyboard's shared lockout and shows the remaining
@@ -87,36 +99,41 @@ fields, Base64-encoded:
 ```json
 {
   "format": "esp32_keyboard_password_backup",
-  "version": 1,
+  "version": 2,
   "exported_at": "<ISO-8601>",
   "device": "<BLE device name>",
   "vault_meta": "<base64 of raw 84-byte meta blob>",
   "records": [
     {
-      "id": 1,
       "name": "<plaintext metadata name>",
       "nonce": "<base64>",
       "ciphertext": "<base64>",
       "tag": "<base64>",
-      "raw_record": "<base64 of raw record blob>"
+      "raw_record": "<base64 of raw v3 record blob>"
     }
   ]
 }
 ```
-
 The backup file contains encrypted records and plaintext record names. It does
-not contain plaintext passwords or the local password, and `id` is only raw
-storage metadata. An initialized vault with no records can still be exported
+not contain plaintext passwords or the local password, and records carry no
+numeric ID. An initialized vault with no records can still be exported
 (metadata only, empty `records` list). Restoring/importing backups is not
 supported.
 
 ### Firmware requirement
 
-The Passwords tab requires backup-aware firmware exposing `0xE101`–`0xE103`.
-Managing the vault (setup/add/edit/delete) additionally requires firmware
-exposing `0xE104`/`0xE105` and handling the authenticated name-keyed management
-commands. On older firmware the page shows firmware unsupported while the
-Keyboard and Macros tabs continue to work normally.
+The Passwords tab requires backup-aware firmware exposing `0xE101`/`0xE102`
+with the kind/name-list record protocol. Older firmware is detected only by
+missing `E101`/`E102` characteristics or legacy record-shaped payloads
+(`PR`/`PM`), which map to firmware unsupported. Because the old index
+characteristic is never probed or used, detection is inherently limited: an
+older empty vault or an older vault without the selected legacy record can
+produce an empty name list and valid metadata, resembling an initialized empty
+new-protocol vault. No data corruption or wrong-record display occurs, and no
+backward compatibility or migration is provided. Managing the vault
+(setup/add/edit/delete) additionally requires firmware exposing
+`0xE104`/`0xE105` and handling the authenticated name-keyed management commands.
+The Keyboard and Macros tabs continue to work normally either way.
 
 ### Security boundaries
 

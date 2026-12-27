@@ -46,29 +46,69 @@ sealed class PasswordBackupException(
 
 /**
  * Transport abstraction for the read-only backup protocol (characteristics
- * E103 index, E102 select, E101 data). Implementations must not interpret
- * blob contents; they only move bytes.
+ * E102 name-keyed select, E101 chunked data). Implementations must not
+ * interpret blob contents; they only move bytes.
  */
 interface PasswordBackupTransport {
-    suspend fun readIndex(): ByteArray
-    suspend fun writeSelect(selector: Int, offset: Int)
+    suspend fun writeSelect(kind: Int, offset: Int, name: String?)
     suspend fun readData(): ByteArray
 }
 
 /**
- * Encodes the 4-byte E102 select/seek payload:
- * [selector, offset_lo, offset_hi, 0].
+ * Encodes the variable E102 select payload (max 19 bytes):
+ * [kind, offset_lo, offset_hi, name_len, name ASCII bytes...].
+ * Kinds: 0 = raw vault meta blob, 1 = streamed name-list blob,
+ * 2 = raw record blob selected by trimmed plaintext name.
  */
 object PasswordBackupSelectCodec {
-    fun encode(selector: Int, offset: Int): ByteArray {
-        require(selector in 0..PasswordVaultLimits.ID_MAX) { "Invalid selector: $selector" }
-        require(offset in 0..0xFFFF) { "Invalid offset: $offset" }
-        return byteArrayOf(
-            selector.toByte(),
-            (offset and 0xFF).toByte(),
-            ((offset shr 8) and 0xFF).toByte(),
-            0
-        )
+    const val KIND_META = 0
+    const val KIND_NAME_LIST = 1
+    const val KIND_RECORD = 2
+    const val MAX_FRAME_LENGTH = 19
+
+    fun encode(kind: Int, offset: Int, name: String? = null): ByteArray {
+        require(kind in KIND_META..KIND_RECORD) { "Invalid select kind: $kind" }
+        require(offset in 0..0xFFFF) { "Invalid select offset: $offset" }
+        val nameBytes: ByteArray = when (kind) {
+            KIND_META, KIND_NAME_LIST -> {
+                require(name == null || name.isEmpty()) {
+                    "Select kind $kind does not take a name"
+                }
+                ByteArray(0)
+            }
+            else -> {
+                require(name != null) { "Select kind $kind requires a name" }
+                require(name.isNotEmpty()) { "Select kind $kind requires a non-empty name" }
+                require(PasswordNameRules.trimAsciiSpaces(name) == name) {
+                    "Record name must not have leading or trailing spaces"
+                }
+                val validation = PasswordNameRules.validate(name)
+                require(validation is PasswordNameValidation.Valid) {
+                    "Invalid record name: ${
+                        (validation as? PasswordNameValidation.Invalid)?.error?.message
+                    }"
+                }
+                val bytes = name.toByteArray(Charsets.UTF_8)
+                require(bytes.size == name.length &&
+                    bytes.size in PasswordVaultLimits.NAME_MIN_LENGTH..
+                    PasswordVaultLimits.NAME_MAX_LENGTH
+                ) {
+                    "Record name must be 1-15 printable ASCII bytes"
+                }
+                require(bytes.all { (it.toInt() and 0xFF) in 0x20..0x7E }) {
+                    "Record name must be printable ASCII"
+                }
+                bytes
+            }
+        }
+        val out = ByteArray(4 + nameBytes.size)
+        require(out.size <= MAX_FRAME_LENGTH) { "Select frame exceeds $MAX_FRAME_LENGTH bytes" }
+        out[0] = kind.toByte()
+        out[1] = (offset and 0xFF).toByte()
+        out[2] = ((offset shr 8) and 0xFF).toByte()
+        out[3] = nameBytes.size.toByte()
+        System.arraycopy(nameBytes, 0, out, 4, nameBytes.size)
+        return out
     }
 }
 
@@ -79,14 +119,14 @@ sealed interface VaultReadResult {
     data class Records(
         val meta: VaultMeta,
         val records: List<VaultRecord>,
-        val corruptIds: List<Int>
+        val corruptNames: List<String>
     ) : VaultReadResult
     data class Error(val message: String) : VaultReadResult
     data class Cancelled(val message: String) : VaultReadResult
 }
 
 /**
- * Reads the index, metadata and records through a [PasswordBackupTransport].
+ * Reads the name list, metadata and records through a [PasswordBackupTransport].
  *
  * The client never decrypts anything and only performs reads plus E102 select
  * writes. Transient transport failures are retried a bounded number of times
@@ -104,16 +144,37 @@ class PasswordBackupClient(
 
     suspend fun readVault(): VaultReadResult {
         return try {
-            val indexBytes = retrying("index") { transport.readIndex() }
-            val ids = try {
-                VaultIndexParser.parse(indexBytes)
+            val nameListBytes = try {
+                readBlob(
+                    kind = PasswordBackupSelectCodec.KIND_NAME_LIST,
+                    name = null,
+                    maxLength = PasswordVaultLimits.NAME_LIST_MAX_LENGTH
+                )
+            } catch (e: PasswordBackupException.OversizedBlob) {
+                return VaultReadResult.Error("Vault name list is oversize: ${e.message}")
+            }
+            val names = try {
+                VaultNameListParser.parse(nameListBytes)
             } catch (e: VaultFormatException) {
-                return VaultReadResult.Error("Invalid vault index: ${e.message}")
+                if (looksLikeLegacyVaultBlob(nameListBytes)) {
+                    return VaultReadResult.Unsupported(
+                        "Firmware uses an unsupported password backup protocol"
+                    )
+                }
+                return VaultReadResult.Error("Invalid vault name list: ${e.message}")
             }
 
-            val metaBytes = readBlob(selector = 0, maxLength = PasswordVaultLimits.META_LENGTH)
+            val metaBytes = try {
+                readBlob(
+                    kind = PasswordBackupSelectCodec.KIND_META,
+                    name = null,
+                    maxLength = PasswordVaultLimits.META_LENGTH
+                )
+            } catch (e: PasswordBackupException.OversizedBlob) {
+                return VaultReadResult.Error("Vault metadata is oversize: ${e.message}")
+            }
             if (metaBytes.isEmpty()) {
-                return if (ids.isEmpty()) {
+                return if (names.isEmpty()) {
                     VaultReadResult.Uninitialized
                 } else {
                     VaultReadResult.Error("Vault metadata is missing")
@@ -124,39 +185,48 @@ class PasswordBackupClient(
             } catch (e: VaultFormatException) {
                 return VaultReadResult.Error("Vault metadata is corrupt: ${e.message}")
             }
-            if (ids.isEmpty()) {
+            if (names.isEmpty()) {
                 return VaultReadResult.Empty(meta)
             }
 
-            val records = ArrayList<VaultRecord>(ids.size)
-            val corruptIds = ArrayList<Int>()
-            for (id in ids) {
+            val records = ArrayList<VaultRecord>(names.size)
+            val corruptNames = ArrayList<String>()
+            for (name in names) {
                 val blob = try {
-                    readBlob(selector = id, maxLength = PasswordVaultLimits.RECORD_MAX_LENGTH)
+                    readBlob(
+                        kind = PasswordBackupSelectCodec.KIND_RECORD,
+                        name = name,
+                        maxLength = PasswordVaultLimits.RECORD_MAX_LENGTH
+                    )
                 } catch (e: PasswordBackupException.OversizedBlob) {
-                    corruptIds.add(id)
+                    corruptNames.add(name)
                     continue
                 } catch (e: PasswordBackupException.MalformedData) {
-                    corruptIds.add(id)
+                    corruptNames.add(name)
                     continue
                 }
                 if (blob.isEmpty()) {
-                    corruptIds.add(id)
+                    corruptNames.add(name)
                     continue
                 }
                 try {
-                    records.add(VaultRecordParser.parse(blob, id))
+                    val record = VaultRecordParser.parse(blob)
+                    if (record.name != name) {
+                        corruptNames.add(name)
+                    } else {
+                        records.add(record)
+                    }
                 } catch (e: VaultFormatException) {
-                    corruptIds.add(id)
+                    corruptNames.add(name)
                 }
             }
-            VaultReadResult.Records(meta, records, corruptIds)
+            VaultReadResult.Records(meta, records, corruptNames)
         } catch (e: PasswordBackupException.Unsupported) {
             VaultReadResult.Unsupported(e.message ?: "Firmware does not support password backup")
         } catch (e: PasswordBackupException.Cancelled) {
             VaultReadResult.Cancelled(e.message ?: "Password vault read cancelled")
         } catch (e: PasswordBackupException.OversizedBlob) {
-            VaultReadResult.Error("Vault metadata is oversize: ${e.message}")
+            VaultReadResult.Error("Vault blob is oversize: ${e.message}")
         } catch (e: PasswordBackupException) {
             VaultReadResult.Error(e.message ?: "Password vault read failed")
         } catch (e: CancellationException) {
@@ -165,22 +235,28 @@ class PasswordBackupClient(
     }
 
     /**
-     * Reads a blob with chunked select/offset + read until an empty read (EOF).
+     * Reads a blob with chunked select(kind, offset, name) + read until an
+     * empty read (EOF), bounded by [maxLength] and a chunk iteration cap.
      */
-    private suspend fun readBlob(selector: Int, maxLength: Int): ByteArray {
+    private suspend fun readBlob(
+        kind: Int,
+        name: String?,
+        maxLength: Int
+    ): ByteArray {
         val output = ByteArrayOutputStream()
         var offset = 0
         var iterations = 0
         val maxIterations = maxLength + 4
+        val description = if (name == null) "kind=$kind" else "kind=$kind name=$name"
         while (true) {
             iterations++
             if (iterations > maxIterations) {
                 throw PasswordBackupException.MalformedData(
-                    "Blob selector=$selector exceeded chunk limit"
+                    "Blob $description exceeded chunk limit"
                 )
             }
-            val chunk = retrying("select/read selector=$selector offset=$offset") {
-                transport.writeSelect(selector, offset)
+            val chunk = retrying("select/read $description offset=$offset") {
+                transport.writeSelect(kind, offset, name)
                 transport.readData()
             }
             if (chunk.isEmpty()) {
@@ -188,18 +264,26 @@ class PasswordBackupClient(
             }
             if (chunk.size > maxLength - output.size()) {
                 throw PasswordBackupException.OversizedBlob(
-                    "Blob selector=$selector exceeds $maxLength bytes"
+                    "Blob $description exceeds $maxLength bytes"
                 )
             }
             output.write(chunk)
             offset += chunk.size
             if (offset > 0xFFFF) {
                 throw PasswordBackupException.OversizedBlob(
-                    "Blob selector=$selector offset overflow"
+                    "Blob $description offset overflow"
                 )
             }
         }
         return output.toByteArray()
+    }
+
+    private fun looksLikeLegacyVaultBlob(bytes: ByteArray): Boolean {
+        if (bytes.size < 2) return false
+        val first = bytes[0]
+        val second = bytes[1]
+        return (first == 'P'.code.toByte() && second == 'R'.code.toByte()) ||
+            (first == 'P'.code.toByte() && second == 'M'.code.toByte())
     }
 
     private suspend fun <T> retrying(description: String, block: suspend () -> T): T {

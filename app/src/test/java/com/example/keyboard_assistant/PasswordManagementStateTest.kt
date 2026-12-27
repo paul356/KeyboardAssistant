@@ -123,12 +123,12 @@ class PasswordManagementStateTest {
 
     @Test
     fun everyErrorStatusLeavesListUnchangedAndKeepsDialogOpen() {
-        val currentList = listOf(buildValidRecord(id = 1, name = "Alice"))
-        val currentState = PasswordsUiState.Records(meta, currentList, corruptCount = 0)
+        val currentList = listOf(buildValidRecord(name = "Alice"))
+        val currentState = PasswordsUiState.Records(meta, currentList, corruptNames = emptyList())
         val reloadedState = PasswordsUiState.Records(
             meta,
-            listOf(buildValidRecord(id = 1, name = "Alice"), buildValidRecord(id = 2, name = "Bob")),
-            corruptCount = 0
+            listOf(buildValidRecord(name = "Alice"), buildValidRecord(name = "Bob")),
+            corruptNames = emptyList()
         )
         for (opcode in listOf(
             PasswordAdminOpcodes.ADD,
@@ -184,11 +184,11 @@ class PasswordManagementStateTest {
 
     @Test
     fun reloadableOutcomesReplaceSnapshot() {
-        val currentState = PasswordsUiState.Records(meta, emptyList(), corruptCount = 0)
+        val currentState = PasswordsUiState.Records(meta, emptyList(), corruptNames = emptyList())
         val reloadedState = PasswordsUiState.Records(
             meta,
-            listOf(buildValidRecord(id = 2, name = "Bob")),
-            corruptCount = 0
+            listOf(buildValidRecord(name = "Bob")),
+            corruptNames = emptyList()
         )
         for (opcode in listOf(
             PasswordAdminOpcodes.SETUP,
@@ -479,7 +479,7 @@ class PasswordManagementStateTest {
 
     @Test
     fun gatingDisablesManagementWhenUnsupportedBusyOrRefreshRequired() {
-        val records = PasswordsUiState.Records(meta, emptyList(), corruptCount = 0)
+        val records = PasswordsUiState.Records(meta, emptyList(), corruptNames = emptyList())
         val empty = PasswordsUiState.Empty(meta)
         val uninitialized = PasswordsUiState.Uninitialized
         val idle = PasswordManagementUiState()
@@ -586,8 +586,8 @@ class PasswordManagementStateTest {
     @Test
     fun recordNameInfoSupportsNameKeyedActionsWithoutStorageId() {
         val records = listOf(
-            buildValidRecord(id = 1, name = "Email"),
-            buildValidRecord(id = 2, name = "Bank Card")
+            buildValidRecord(name = "Email"),
+            buildValidRecord(name = "Bank Card")
         )
         val infos = PasswordRecordNames.analyze(records)
         assertEquals(listOf("Email", "Bank Card"), infos.map { it.displayName })

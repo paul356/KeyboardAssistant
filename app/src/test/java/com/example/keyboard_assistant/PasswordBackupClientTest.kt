@@ -9,43 +9,44 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private data class SelectCall(val kind: Int, val offset: Int, val name: String?)
+
 private class FakePasswordBackupTransport(
-    private val index: ByteArray = ByteArray(13),
-    private val blobs: Map<Int, ByteArray> = emptyMap(),
+    private val metaBlob: ByteArray = ByteArray(0),
+    private val nameList: ByteArray = ByteArray(0),
+    private val records: Map<String, ByteArray> = emptyMap(),
     private val chunkSize: Int = 16,
     private val missing: Boolean = false,
-    val indexFailures: ArrayDeque<PasswordBackupException> = ArrayDeque(),
-    val writeSelectFailures: ArrayDeque<PasswordBackupException> = ArrayDeque(),
-    val readDataFailures: ArrayDeque<PasswordBackupException> = ArrayDeque()
+    val selectFailures: ArrayDeque<PasswordBackupException> = ArrayDeque(),
+    val readDataFailures: ArrayDeque<PasswordBackupException> = ArrayDeque(),
+    val readFailuresAtCall: MutableMap<Int, PasswordBackupException> = mutableMapOf()
 ) : PasswordBackupTransport {
-    var indexCalls = 0
     var writeSelectCalls = 0
     var readDataCalls = 0
-    val selectHistory = mutableListOf<Pair<Int, Int>>()
+    val selectHistory = mutableListOf<SelectCall>()
     val selectPayloadHistory = mutableListOf<ByteArray>()
     private var currentBlob: ByteArray = ByteArray(0)
     private var currentOffset = 0
 
-    override suspend fun readIndex(): ByteArray {
-        if (missing) throw PasswordBackupException.Unsupported()
-        indexCalls++
-        indexFailures.removeFirstOrNull()?.let { throw it }
-        return index.copyOf()
-    }
-
-    override suspend fun writeSelect(selector: Int, offset: Int) {
+    override suspend fun writeSelect(kind: Int, offset: Int, name: String?) {
         if (missing) throw PasswordBackupException.Unsupported()
         writeSelectCalls++
-        writeSelectFailures.removeFirstOrNull()?.let { throw it }
-        selectHistory.add(selector to offset)
-        selectPayloadHistory.add(PasswordBackupSelectCodec.encode(selector, offset))
-        currentBlob = blobs[selector] ?: ByteArray(0)
+        selectFailures.removeFirstOrNull()?.let { throw it }
+        selectHistory.add(SelectCall(kind, offset, name))
+        selectPayloadHistory.add(PasswordBackupSelectCodec.encode(kind, offset, name))
+        currentBlob = when (kind) {
+            PasswordBackupSelectCodec.KIND_META -> metaBlob
+            PasswordBackupSelectCodec.KIND_NAME_LIST -> nameList
+            PasswordBackupSelectCodec.KIND_RECORD -> records[name ?: ""] ?: ByteArray(0)
+            else -> ByteArray(0)
+        }
         currentOffset = offset
     }
 
     override suspend fun readData(): ByteArray {
         if (missing) throw PasswordBackupException.Unsupported()
         readDataCalls++
+        readFailuresAtCall.remove(readDataCalls)?.let { throw it }
         readDataFailures.removeFirstOrNull()?.let { throw it }
         if (currentOffset >= currentBlob.size) return ByteArray(0)
         val end = minOf(currentOffset + chunkSize, currentBlob.size)
@@ -69,19 +70,27 @@ class PasswordBackupClientTest {
     }
 
     @Test
-    fun selectPayloadBytesAreExactFourByteLittleEndian() {
-        assertArrayEquals(byteArrayOf(0, 0, 0, 0), PasswordBackupSelectCodec.encode(0, 0))
-        assertArrayEquals(byteArrayOf(1, 2, 1, 0), PasswordBackupSelectCodec.encode(1, 0x0102))
-        assertArrayEquals(byteArrayOf(99, 0xFF.toByte(), 0xFF.toByte(), 0), PasswordBackupSelectCodec.encode(99, 0xFFFF))
+    fun emptyNameListAndEmptyMetaIsUninitialized() = runBlocking {
+        val transport = FakePasswordBackupTransport(chunkSize = 16)
+        val result = PasswordBackupClient(transport, maxRetries = 1).readVault()
+        assertEquals(VaultReadResult.Uninitialized, result)
+        assertEquals(
+            listOf(
+                SelectCall(PasswordBackupSelectCodec.KIND_NAME_LIST, 0, null),
+                SelectCall(PasswordBackupSelectCodec.KIND_META, 0, null)
+            ),
+            transport.selectHistory
+        )
+        assertEquals(2, transport.readDataCalls)
     }
 
     @Test
-    fun metaReassemblesAcrossChunkSizesAndVerifiesOffsets() = runBlocking {
+    fun metaReassemblesAcrossChunkSizesAndVerifiesOffsetsAndPayloads() = runBlocking {
         val metaBytes = buildMetaBytes(iterations = 100_000L)
         for (chunkSize in listOf(1, 16, 22, 84)) {
             val transport = FakePasswordBackupTransport(
-                index = ByteArray(13),
-                blobs = mapOf(0 to metaBytes),
+                metaBlob = metaBytes,
+                nameList = ByteArray(0),
                 chunkSize = chunkSize
             )
             val result = PasswordBackupClient(transport, maxRetries = 1).readVault()
@@ -90,121 +99,224 @@ class PasswordBackupClientTest {
             assertEquals(100_000L, meta.iterations)
             assertArrayEquals(metaBytes, meta.raw)
 
-            val expected = expectedOffsets(metaBytes.size, chunkSize).map { 0 to it }
+            val expected = listOf(
+                SelectCall(PasswordBackupSelectCodec.KIND_NAME_LIST, 0, null)
+            ) + expectedOffsets(metaBytes.size, chunkSize).map {
+                SelectCall(PasswordBackupSelectCodec.KIND_META, it, null)
+            }
             assertEquals(expected, transport.selectHistory)
             transport.selectPayloadHistory.forEachIndexed { index, payload ->
+                val call = expected[index]
                 assertArrayEquals(
-                    PasswordBackupSelectCodec.encode(0, expected[index].second),
+                    PasswordBackupSelectCodec.encode(call.kind, call.offset, call.name),
                     payload
                 )
+                assertTrue(payload.size <= PasswordBackupSelectCodec.MAX_FRAME_LENGTH)
             }
         }
     }
 
     @Test
-    fun recordsReassembleForMinAndMaxBlobsWithChunkSizes() = runBlocking {
-        val metaBytes = buildMetaBytes()
-        val minRecordBytes = buildRecordBytes(id = 1, name = "a", ciphertext = ByteArray(8) { 1 })
-        val maxRecordBytes = buildRecordBytes(
-            id = 99,
-            name = "N".repeat(24),
-            ciphertext = ByteArray(64) { 2 }
-        )
-        assertEquals(42, minRecordBytes.size)
-        assertEquals(121, maxRecordBytes.size)
-
-        for (chunkSize in listOf(1, 16, 22, 121)) {
-            val transport = FakePasswordBackupTransport(
-                index = buildIndexBytes(1, 99),
-                blobs = mapOf(
-                    0 to metaBytes,
-                    1 to minRecordBytes,
-                    99 to maxRecordBytes,
-                    5 to buildRecordBytes(id = 5) // not indexed, must never be selected
-                ),
-                chunkSize = chunkSize
-            )
-            val result = PasswordBackupClient(transport, maxRetries = 1).readVault()
-            assertTrue("chunkSize=$chunkSize result=$result", result is VaultReadResult.Records)
-            val records = (result as VaultReadResult.Records)
-            assertEquals(emptyList<Int>(), records.corruptIds)
-            assertEquals(listOf(1, 99), records.records.map { it.id })
-            assertEquals("a", records.records[0].name)
-            assertEquals("N".repeat(24), records.records[1].name)
-            assertArrayEquals(minRecordBytes, records.records[0].rawRecord)
-            assertArrayEquals(maxRecordBytes, records.records[1].rawRecord)
-            assertEquals(setOf(0, 1, 99), transport.selectHistory.map { it.first }.toSet())
-
-            val expected = expectedOffsets(metaBytes.size, chunkSize).map { 0 to it } +
-                expectedOffsets(42, chunkSize).map { 1 to it } +
-                expectedOffsets(121, chunkSize).map { 99 to it }
-            assertEquals(expected, transport.selectHistory)
-        }
-    }
-
-    @Test
-    fun emptyFirstChunkMeansEofAndUninitializedVault() = runBlocking {
-        val transport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = emptyMap(),
-            chunkSize = 16
-        )
-        val result = PasswordBackupClient(transport, maxRetries = 1).readVault()
-        assertEquals(VaultReadResult.Uninitialized, result)
-        assertEquals(listOf(0 to 0), transport.selectHistory)
-        assertEquals(1, transport.readDataCalls)
-    }
-
-    @Test
-    fun emptyIndexWithValidMetaIsEmptyVault() = runBlocking {
+    fun emptyNameListWithValidMetaIsEmptyVault() = runBlocking {
         val metaBytes = buildMetaBytes()
         val transport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to metaBytes),
+            metaBlob = metaBytes,
+            nameList = ByteArray(0),
             chunkSize = 16
         )
         val result = PasswordBackupClient(transport, maxRetries = 1).readVault()
         assertTrue(result is VaultReadResult.Empty)
         assertArrayEquals(metaBytes, (result as VaultReadResult.Empty).meta.raw)
+        assertEquals(
+            setOf(PasswordBackupSelectCodec.KIND_NAME_LIST, PasswordBackupSelectCodec.KIND_META),
+            transport.selectHistory.map { it.kind }.toSet()
+        )
+        assertFalse(transport.selectHistory.any { it.kind == PasswordBackupSelectCodec.KIND_RECORD })
+    }
+
+    @Test
+    fun recordsReassembleForMinAndMaxBlobsWithChunkSizes() = runBlocking {
+        val metaBytes = buildMetaBytes()
+        val names = listOf("a", "N".repeat(15))
+        val minRecordBytes = buildRecordBytes(
+            name = "a",
+            ciphertext = ByteArray(8) { 1 }
+        )
+        val maxRecordBytes = buildRecordBytes(
+            name = "N".repeat(15),
+            ciphertext = ByteArray(64) { 2 }
+        )
+        assertEquals(41, minRecordBytes.size)
+        assertEquals(111, maxRecordBytes.size)
+        val nameListBytes = buildNameListBytes(names)
+        val records = mapOf(
+            "a" to minRecordBytes,
+            "N".repeat(15) to maxRecordBytes,
+            "Unused" to buildRecordBytes(name = "Unused") // never listed, must not be selected
+        )
+
+        for (chunkSize in listOf(1, 16, 22, 111)) {
+            val transport = FakePasswordBackupTransport(
+                metaBlob = metaBytes,
+                nameList = nameListBytes,
+                records = records,
+                chunkSize = chunkSize
+            )
+            val result = PasswordBackupClient(transport, maxRetries = 1).readVault()
+            assertTrue("chunkSize=$chunkSize result=$result", result is VaultReadResult.Records)
+            val parsed = result as VaultReadResult.Records
+            assertEquals(emptyList<String>(), parsed.corruptNames)
+            assertEquals(names, parsed.records.map { it.name })
+            assertArrayEquals(minRecordBytes, parsed.records[0].rawRecord)
+            assertArrayEquals(maxRecordBytes, parsed.records[1].rawRecord)
+
+            val expected = expectedOffsets(nameListBytes.size, chunkSize).map {
+                SelectCall(PasswordBackupSelectCodec.KIND_NAME_LIST, it, null)
+            } + expectedOffsets(metaBytes.size, chunkSize).map {
+                SelectCall(PasswordBackupSelectCodec.KIND_META, it, null)
+            } + names.flatMap { name ->
+                val blob = records.getValue(name)
+                expectedOffsets(blob.size, chunkSize).map {
+                    SelectCall(PasswordBackupSelectCodec.KIND_RECORD, it, name)
+                }
+            }
+            assertEquals(expected, transport.selectHistory)
+            transport.selectPayloadHistory.forEachIndexed { index, payload ->
+                val call = expected[index]
+                assertArrayEquals(
+                    PasswordBackupSelectCodec.encode(call.kind, call.offset, call.name),
+                    payload
+                )
+                assertTrue(payload.size <= PasswordBackupSelectCodec.MAX_FRAME_LENGTH)
+            }
+            assertEquals(
+                setOf(
+                    PasswordBackupSelectCodec.KIND_META,
+                    PasswordBackupSelectCodec.KIND_NAME_LIST,
+                    PasswordBackupSelectCodec.KIND_RECORD
+                ),
+                transport.selectHistory.map { it.kind }.toSet()
+            )
+            assertFalse(transport.selectHistory.any { it.name == "Unused" })
+        }
+    }
+
+    @Test
+    fun moreThanNinetyNineNamesParseAndRead() = runBlocking {
+        val names = (0 until 120).map { "key" + it.toString().padStart(3, '0') }
+        val nameListBytes = buildNameListBytes(names)
+        val records = names.associateWith { buildRecordBytes(name = it) }
+        val transport = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = nameListBytes,
+            records = records,
+            chunkSize = 128
+        )
+        val result = PasswordBackupClient(transport, maxRetries = 0).readVault()
+        assertTrue(result is VaultReadResult.Records)
+        val parsed = result as VaultReadResult.Records
+        assertEquals(120, parsed.records.size)
+        assertEquals(names, parsed.records.map { it.name })
+        assertEquals(emptyList<String>(), parsed.corruptNames)
+        val recordSelectNames = transport.selectHistory
+            .filter { it.kind == PasswordBackupSelectCodec.KIND_RECORD }
+            .map { it.name }
+            .toSet()
+        assertEquals(names.toSet(), recordSelectNames)
+        assertTrue(transport.selectHistory.count { it.kind == PasswordBackupSelectCodec.KIND_RECORD } >= 240)
     }
 
     @Test
     fun corruptMetaIsErrorAndNeverGuessesInitialized() = runBlocking {
-        // Empty index + corrupt metadata bytes.
+        // Empty name list + corrupt metadata bytes.
         val corruptMeta = buildMetaBytes(magic = "PX")
-        val emptyIndexTransport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to corruptMeta)
+        val corruptTransport = FakePasswordBackupTransport(
+            metaBlob = corruptMeta,
+            nameList = ByteArray(0)
         )
-        assertTrue(
-            PasswordBackupClient(emptyIndexTransport).readVault() is VaultReadResult.Error
-        )
+        assertTrue(PasswordBackupClient(corruptTransport).readVault() is VaultReadResult.Error)
 
-        // Non-empty index + missing metadata must not be treated as initialized/empty.
+        // Non-empty name list + missing metadata must not be treated as initialized/empty.
+        val names = listOf("Alice")
         val missingMetaTransport = FakePasswordBackupTransport(
-            index = buildIndexBytes(1),
-            blobs = mapOf(1 to buildRecordBytes(id = 1))
+            metaBlob = ByteArray(0),
+            nameList = buildNameListBytes(names),
+            records = mapOf("Alice" to buildRecordBytes(name = "Alice"))
         )
         val missingMetaResult = PasswordBackupClient(missingMetaTransport).readVault()
         assertTrue(missingMetaResult is VaultReadResult.Error)
-        assertFalse(missingMetaTransport.selectHistory.any { it.first == 1 })
+        assertFalse(
+            missingMetaTransport.selectHistory.any {
+                it.kind == PasswordBackupSelectCodec.KIND_RECORD
+            }
+        )
 
-        // Non-empty index + malformed metadata.
+        // Non-empty name list + malformed metadata bytes.
         val badMetaTransport = FakePasswordBackupTransport(
-            index = buildIndexBytes(1),
-            blobs = mapOf(0 to ByteArray(83), 1 to buildRecordBytes(id = 1))
+            metaBlob = ByteArray(83),
+            nameList = buildNameListBytes(names),
+            records = mapOf("Alice" to buildRecordBytes(name = "Alice"))
         )
         assertTrue(PasswordBackupClient(badMetaTransport).readVault() is VaultReadResult.Error)
+        assertFalse(
+            badMetaTransport.selectHistory.any {
+                it.kind == PasswordBackupSelectCodec.KIND_RECORD
+            }
+        )
     }
 
     @Test
-    fun malformedIndexLengthIsErrorWithoutFurtherOperations() = runBlocking {
-        for (index in listOf(ByteArray(12), ByteArray(14), ByteArray(0))) {
-            val transport = FakePasswordBackupTransport(index = index)
+    fun malformedNameListIsErrorWithoutFurtherOperations() = runBlocking {
+        val malformed = listOf(
+            byteArrayOf(0),
+            byteArrayOf(5, 'a'.code.toByte()),
+            byteArrayOf(16) + ByteArray(16) { 'a'.code.toByte() },
+            byteArrayOf(1, 0x80.toByte())
+        )
+        for (nameList in malformed) {
+            val transport = FakePasswordBackupTransport(
+                metaBlob = buildMetaBytes(),
+                nameList = nameList
+            )
             val result = PasswordBackupClient(transport).readVault()
-            assertTrue("size=${index.size}", result is VaultReadResult.Error)
-            assertEquals(0, transport.writeSelectCalls)
-            assertEquals(0, transport.readDataCalls)
+            assertTrue("nameList=${nameList.size}", result is VaultReadResult.Error)
+            assertTrue(transport.selectHistory.isNotEmpty())
+            assertTrue(
+                transport.selectHistory.all {
+                    it.kind == PasswordBackupSelectCodec.KIND_NAME_LIST
+                }
+            )
+            assertEquals(transport.selectHistory.size, transport.writeSelectCalls)
+            assertEquals(transport.selectHistory.size, transport.readDataCalls)
+        }
+    }
+
+    @Test
+    fun legacyNameListPayloadsMapToUnsupportedWithoutOtherReads() = runBlocking {
+        val legacyPayloads = listOf(
+            buildLegacyV2Blob(name = "Wifi"),
+            buildMetaBytes()
+        )
+        for (nameList in legacyPayloads) {
+            val transport = FakePasswordBackupTransport(
+                metaBlob = buildMetaBytes(),
+                nameList = nameList,
+                chunkSize = 84
+            )
+            val result = PasswordBackupClient(transport).readVault()
+            assertTrue("payload=${nameList.size}", result is VaultReadResult.Unsupported)
+            assertTrue(transport.selectHistory.isNotEmpty())
+            assertTrue(
+                transport.selectHistory.all {
+                    it.kind == PasswordBackupSelectCodec.KIND_NAME_LIST
+                }
+            )
+            assertFalse(
+                transport.selectHistory.any {
+                    it.kind == PasswordBackupSelectCodec.KIND_META ||
+                        it.kind == PasswordBackupSelectCodec.KIND_RECORD
+                }
+            )
         }
     }
 
@@ -213,81 +325,148 @@ class PasswordBackupClientTest {
         val oversized = buildMetaBytes() + byteArrayOf(1)
         assertEquals(85, oversized.size)
         val transport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to oversized),
+            metaBlob = oversized,
+            nameList = ByteArray(0),
             chunkSize = 16
         )
         val result = PasswordBackupClient(transport).readVault()
         assertTrue(result is VaultReadResult.Error)
-        // Chunks at offsets 0,16,32,48,64,80; the last chunk pushes past 84.
-        assertEquals(6, transport.writeSelectCalls)
+        // Name-list EOF plus meta chunks at offsets 0,16,32,48,64,80.
+        assertEquals(
+            6,
+            transport.selectHistory.count { it.kind == PasswordBackupSelectCodec.KIND_META }
+        )
 
         val singleChunkTransport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to oversized),
+            metaBlob = oversized,
+            nameList = ByteArray(0),
             chunkSize = 100
         )
         assertTrue(PasswordBackupClient(singleChunkTransport).readVault() is VaultReadResult.Error)
-        assertEquals(1, singleChunkTransport.writeSelectCalls)
+        assertEquals(
+            1,
+            singleChunkTransport.selectHistory.count {
+                it.kind == PasswordBackupSelectCodec.KIND_META
+            }
+        )
     }
 
     @Test
-    fun corruptRecordsAreSkippedAndCountedIncludingOversize() = runBlocking {
+    fun oversizedNameListIsRejectedWithoutTruncation() = runBlocking {
+        val oversized = ByteArray(PasswordVaultLimits.NAME_LIST_MAX_LENGTH + 1)
+        val transport = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = oversized,
+            chunkSize = 4096
+        )
+        val result = PasswordBackupClient(transport).readVault()
+        assertTrue(result is VaultReadResult.Error)
+        val message = (result as VaultReadResult.Error).message
+        assertTrue(message, message.contains("name list"))
+        assertTrue(message, message.contains("oversize"))
+        assertTrue(
+            transport.selectHistory.all {
+                it.kind == PasswordBackupSelectCodec.KIND_NAME_LIST
+            }
+        )
+    }
+
+    @Test
+    fun corruptRecordsAreSkippedAndListedByNameInOrder() = runBlocking {
         val metaBytes = buildMetaBytes()
-        val validRecord = buildRecordBytes(id = 1, name = "Good")
-        val badMagic = buildRecordBytes(id = 3, magic = "PX")
-        val mismatchedId = buildRecordBytes(id = 9, name = "Wrong")
+        val names = listOf(
+            "BadMagic",
+            "Good",
+            "Mismatch",
+            "Missing",
+            "OversizedBlob15",
+            "V2"
+        )
+        val validRecord = buildRecordBytes(name = "Good")
+        val badMagic = buildRecordBytes(name = "BadMagic", magic = "PX")
+        val wrongName = buildRecordBytes(name = "Wrong")
         val oversized = buildRecordBytes(
-            id = 5,
-            name = "N".repeat(24),
+            name = "OversizedBlob15",
             ciphertext = ByteArray(64) { 2 }
         ) + byteArrayOf(1)
-        assertEquals(122, oversized.size)
+        assertEquals(112, oversized.size)
+        val legacyV2 = buildLegacyV2Blob(name = "V2")
 
         val transport = FakePasswordBackupTransport(
-            index = buildIndexBytes(1, 2, 3, 4, 5),
-            blobs = mapOf(
-                0 to metaBytes,
-                1 to validRecord,
-                // 2 missing
-                3 to badMagic,
-                4 to mismatchedId,
-                5 to oversized
+            metaBlob = metaBytes,
+            nameList = buildNameListBytes(names),
+            records = mapOf(
+                "BadMagic" to badMagic,
+                "Good" to validRecord,
+                "Mismatch" to wrongName,
+                "Missing" to ByteArray(0),
+                "OversizedBlob15" to oversized,
+                "V2" to legacyV2,
+                "Unused" to buildRecordBytes(name = "Unused")
             ),
             chunkSize = 16
         )
         val result = PasswordBackupClient(transport).readVault()
         assertTrue(result is VaultReadResult.Records)
-        val records = result as VaultReadResult.Records
-        assertEquals(listOf(1), records.records.map { it.id })
-        assertEquals("Good", records.records[0].name)
-        assertEquals(listOf(2, 3, 4, 5), records.corruptIds)
-        assertFalse(transport.selectHistory.any { it.first > 5 })
+        val parsed = result as VaultReadResult.Records
+        assertEquals(listOf("Good"), parsed.records.map { it.name })
+        assertArrayEquals(validRecord, parsed.records[0].rawRecord)
+        assertEquals(
+            listOf("BadMagic", "Mismatch", "Missing", "OversizedBlob15", "V2"),
+            parsed.corruptNames
+        )
+        assertEquals(
+            names.toSet(),
+            transport.selectHistory
+                .filter { it.kind == PasswordBackupSelectCodec.KIND_RECORD }
+                .map { it.name }
+                .toSet()
+        )
+        assertFalse(transport.selectHistory.any { it.name == "Unused" })
     }
 
     @Test
     fun missingCharacteristicsReportUnsupported() = runBlocking {
         val missingTransport = FakePasswordBackupTransport(missing = true)
         assertTrue(PasswordBackupClient(missingTransport).readVault() is VaultReadResult.Unsupported)
-        assertEquals(0, missingTransport.indexCalls)
+        assertEquals(0, missingTransport.writeSelectCalls)
+        assertEquals(0, missingTransport.readDataCalls)
 
-        val writeUnsupported = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to buildMetaBytes())
+        val selectUnsupported = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0)
         )
-        writeUnsupported.writeSelectFailures.addLast(PasswordBackupException.Unsupported())
-        val result = PasswordBackupClient(writeUnsupported).readVault()
-        assertTrue(result is VaultReadResult.Unsupported)
-        assertEquals(1, writeUnsupported.writeSelectCalls)
-        assertEquals(0, writeUnsupported.readDataCalls)
+        selectUnsupported.selectFailures.addLast(PasswordBackupException.Unsupported())
+        assertTrue(PasswordBackupClient(selectUnsupported).readVault() is VaultReadResult.Unsupported)
+        assertEquals(1, selectUnsupported.writeSelectCalls)
+        assertEquals(0, selectUnsupported.readDataCalls)
+
+        val dataUnsupported = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0)
+        )
+        dataUnsupported.readDataFailures.addLast(PasswordBackupException.Unsupported())
+        assertTrue(PasswordBackupClient(dataUnsupported).readVault() is VaultReadResult.Unsupported)
+        assertEquals(1, dataUnsupported.writeSelectCalls)
+        assertEquals(1, dataUnsupported.readDataCalls)
+
+        val disconnected = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0)
+        )
+        disconnected.readDataFailures.addLast(PasswordBackupException.Disconnected())
+        assertEquals(
+            VaultReadResult.Error("Keyboard is not connected"),
+            PasswordBackupClient(disconnected).readVault()
+        )
     }
 
     @Test
     fun transientFailuresAreRetriedBounded() = runBlocking {
         // Recover from one read failure by redoing select+read.
         val recoverTransport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to buildMetaBytes()),
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0),
             chunkSize = 84
         )
         recoverTransport.readDataFailures.addLast(PasswordBackupException.Timeout())
@@ -299,40 +478,54 @@ class PasswordBackupClientTest {
         ).readVault()
         assertTrue(recovered is VaultReadResult.Empty)
         assertEquals(1, retries.size)
-        assertTrue(retries[0].first.contains("selector=0 offset=0"))
+        assertTrue(retries[0].first.contains("kind=1 offset=0"))
         assertEquals(1, retries[0].second)
-        // Offset 0 attempted twice, then EOF at offset 84.
         assertEquals(
-            listOf(0 to 0, 0 to 0, 0 to 84),
+            listOf(
+                SelectCall(PasswordBackupSelectCodec.KIND_NAME_LIST, 0, null),
+                SelectCall(PasswordBackupSelectCodec.KIND_NAME_LIST, 0, null),
+                SelectCall(PasswordBackupSelectCodec.KIND_META, 0, null),
+                SelectCall(PasswordBackupSelectCodec.KIND_META, 84, null)
+            ),
             recoverTransport.selectHistory
         )
-        assertEquals(3, recoverTransport.readDataCalls)
+        assertEquals(4, recoverTransport.readDataCalls)
+
+        // Recover from one select failure by redoing select+read.
+        val selectRecover = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0),
+            chunkSize = 84
+        )
+        selectRecover.selectFailures.addLast(PasswordBackupException.Timeout())
+        val selectRetries = mutableListOf<Pair<String, Int>>()
+        val selectRecovered = PasswordBackupClient(
+            transport = selectRecover,
+            maxRetries = 1,
+            onRetry = { description, attempt -> selectRetries.add(description to attempt) }
+        ).readVault()
+        assertTrue(selectRecovered is VaultReadResult.Empty)
+        assertEquals(1, selectRetries.size)
+        assertEquals(4, selectRecover.writeSelectCalls)
+        assertEquals(3, selectRecover.readDataCalls)
 
         // Persistent transient failure stops after maxRetries + 1 attempts.
         val failingTransport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to buildMetaBytes())
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0)
         )
         repeat(5) { failingTransport.readDataFailures.addLast(PasswordBackupException.Timeout()) }
         val failed = PasswordBackupClient(failingTransport, maxRetries = 1).readVault()
         assertTrue(failed is VaultReadResult.Error)
         assertEquals(2, failingTransport.writeSelectCalls)
         assertEquals(2, failingTransport.readDataCalls)
-
-        // Index read retries are bounded too.
-        val indexFailing = FakePasswordBackupTransport(index = ByteArray(13))
-        repeat(5) { indexFailing.indexFailures.addLast(PasswordBackupException.Timeout()) }
-        val indexResult = PasswordBackupClient(indexFailing, maxRetries = 2).readVault()
-        assertTrue(indexResult is VaultReadResult.Error)
-        assertEquals(3, indexFailing.indexCalls)
-        assertEquals(0, indexFailing.writeSelectCalls)
     }
 
     @Test
     fun nonTransientFailuresAreNotRetried() = runBlocking {
         val transport = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to buildMetaBytes())
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0)
         )
         transport.readDataFailures.addLast(
             PasswordBackupException.TransportFailure(
@@ -349,27 +542,48 @@ class PasswordBackupClientTest {
 
     @Test
     fun cancellationStopsWithoutFurtherOperations() = runBlocking {
-        val transport = FakePasswordBackupTransport(
-            index = buildIndexBytes(1),
-            blobs = mapOf(
-                0 to buildMetaBytes(),
-                1 to buildRecordBytes(id = 1)
-            )
+        val firstReadCancelled = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = buildNameListBytes(listOf("Alice")),
+            records = mapOf("Alice" to buildRecordBytes(name = "Alice")),
+            chunkSize = 84
         )
-        transport.readDataFailures.addLast(PasswordBackupException.Cancelled())
-        val result = PasswordBackupClient(transport, maxRetries = 3).readVault()
-        assertTrue(result is VaultReadResult.Cancelled)
-        assertEquals(1, transport.writeSelectCalls)
-        assertEquals(1, transport.readDataCalls)
-        assertEquals(listOf(0 to 0), transport.selectHistory)
-        assertEquals(1, transport.indexCalls)
+        firstReadCancelled.readDataFailures.addLast(PasswordBackupException.Cancelled())
+        val firstResult = PasswordBackupClient(firstReadCancelled, maxRetries = 3).readVault()
+        assertTrue(firstResult is VaultReadResult.Cancelled)
+        assertEquals(1, firstReadCancelled.writeSelectCalls)
+        assertEquals(1, firstReadCancelled.readDataCalls)
+        assertEquals(
+            listOf(SelectCall(PasswordBackupSelectCodec.KIND_NAME_LIST, 0, null)),
+            firstReadCancelled.selectHistory
+        )
 
         val selectCancelled = FakePasswordBackupTransport(
-            index = ByteArray(13),
-            blobs = mapOf(0 to buildMetaBytes())
+            metaBlob = buildMetaBytes(),
+            nameList = ByteArray(0)
         )
-        selectCancelled.writeSelectFailures.addLast(PasswordBackupException.Cancelled())
+        selectCancelled.selectFailures.addLast(PasswordBackupException.Cancelled())
         assertTrue(PasswordBackupClient(selectCancelled).readVault() is VaultReadResult.Cancelled)
         assertEquals(0, selectCancelled.readDataCalls)
+
+        // Cancel during the record read (after name-list EOF, meta chunks).
+        val recordCancelled = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(),
+            nameList = buildNameListBytes(listOf("Alice")),
+            records = mapOf("Alice" to buildRecordBytes(name = "Alice")),
+            chunkSize = 84
+        )
+        recordCancelled.readFailuresAtCall[5] = PasswordBackupException.Cancelled()
+        val recordResult = PasswordBackupClient(recordCancelled, maxRetries = 3).readVault()
+        assertTrue(recordResult is VaultReadResult.Cancelled)
+        assertEquals(5, recordCancelled.writeSelectCalls)
+        assertEquals(5, recordCancelled.readDataCalls)
+        assertEquals(
+            SelectCall(PasswordBackupSelectCodec.KIND_RECORD, 0, "Alice"),
+            recordCancelled.selectHistory.last()
+        )
+        assertEquals(1, recordCancelled.selectHistory.count {
+            it.kind == PasswordBackupSelectCodec.KIND_RECORD
+        })
     }
 }

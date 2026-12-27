@@ -39,30 +39,28 @@ class PasswordBackupExportTest {
         val cipher1 = ByteArray(9) { (it + 3).toByte() }
         val tag1 = ByteArray(16) { (it + 5).toByte() }
         val record1Bytes = buildRecordBytes(
-            id = 1,
             name = "a\"b\\c",
             nonce = nonce1,
             ciphertext = cipher1,
             tag = tag1
         )
-        val record1 = VaultRecordParser.parse(record1Bytes, 1)
+        val record1 = VaultRecordParser.parse(record1Bytes)
 
         val nonce2 = ByteArray(12) { 0x21 }
         val cipher2 = ByteArray(16) { 0x22 }
         val tag2 = ByteArray(16) { 0x23 }
         val record2Bytes = buildRecordBytes(
-            id = 7,
             name = "Email Account",
             nonce = nonce2,
             ciphertext = cipher2,
             tag = tag2
         )
-        val record2 = VaultRecordParser.parse(record2Bytes, 7)
+        val record2 = VaultRecordParser.parse(record2Bytes)
 
         val state = PasswordsUiState.Records(
             meta = meta,
             records = listOf(record1, record2),
-            corruptCount = 3
+            corruptNames = listOf("Bad One", "Bad Two", "Bad Three")
         )
         val json = PasswordBackupExport.buildPayload(
             state = state,
@@ -79,30 +77,32 @@ class PasswordBackupExportTest {
         assertEquals(
             listOf(
                 "format", "version", "exported_at", "device", "vault_meta", "records",
-                "id", "name", "nonce", "ciphertext", "tag", "raw_record",
-                "id", "name", "nonce", "ciphertext", "tag", "raw_record"
+                "name", "nonce", "ciphertext", "tag", "raw_record",
+                "name", "nonce", "ciphertext", "tag", "raw_record"
             ),
             keys
         )
 
-        // No plaintext-password or cryptographic-secret fields beyond encrypted blobs.
+        // No plaintext-password, cryptographic-secret, or numeric ID fields.
         val keySet = keys.toSet()
         assertEquals(
             setOf(
                 "format", "version", "exported_at", "device", "vault_meta", "records",
-                "id", "name", "nonce", "ciphertext", "tag", "raw_record"
+                "name", "nonce", "ciphertext", "tag", "raw_record"
             ),
             keySet
         )
+        assertFalse(keySet.contains("id"))
         assertFalse(keySet.contains("password"))
         assertFalse(keySet.contains("plaintext"))
         assertFalse(keySet.contains("local_password"))
         assertFalse(keySet.contains("kek"))
         assertFalse(keySet.contains("decrypt"))
+        assertFalse(output.contains("\"id\""))
 
         // Header field values and escaping.
         assertTrue(output.contains("\"format\": \"esp32_keyboard_password_backup\""))
-        assertTrue(output.contains("\"version\": 1,"))
+        assertTrue(output.contains("\"version\": 2,"))
         assertTrue(output.contains("\"exported_at\": \"2026-12-26T13:14:15Z\""))
         assertTrue(output.contains("\"device\": \"KB \\\"A\\\"\\n\\\\B\""))
         assertTrue(output.contains("\"name\": \"a\\\"b\\\\c\""))
@@ -111,10 +111,8 @@ class PasswordBackupExportTest {
         // Base64 fields decode to exact raw bytes.
         assertArrayEquals(metaBytes, Base64.getDecoder().decode(extractString(output, "vault_meta")))
 
-        val record1Start = output.indexOf("\"id\": 1")
-        val record2Start = output.indexOf("\"id\": 2") // should not exist
-        assertEquals(-1, record2Start)
-        val secondRecordStart = output.indexOf("\"id\": 7")
+        val record1Start = output.indexOf("\"name\": \"a\\\"b\\\\c\"")
+        val secondRecordStart = output.indexOf("\"name\": \"Email Account\"")
         assertTrue(record1Start >= 0 && secondRecordStart > record1Start)
 
         assertArrayEquals(nonce1, Base64.getDecoder().decode(extractString(output, "nonce", record1Start, secondRecordStart)))
@@ -139,7 +137,8 @@ class PasswordBackupExportTest {
             base64 = base64
         )
         assertNotNull(json)
-        assertTrue(json!!.contains("\"records\": []"))
+        assertTrue(json!!.contains("\"version\": 2,"))
+        assertTrue(json.contains("\"records\": []"))
         assertFalse(json.contains("\"id\""))
         val keys = Regex("\"([a-z_]+)\":").findAll(json).map { it.groupValues[1] }.toList()
         assertEquals(
@@ -150,18 +149,28 @@ class PasswordBackupExportTest {
     }
 
     @Test
-    fun onlyValidRecordsAreIncludedAndCorruptCountIsNotSerialized() {
+    fun onlyValidRecordsAreIncludedInOrderAndCorruptNamesAreNotSerialized() {
         val meta = buildValidMeta()
-        val valid = buildValidRecord(id = 4, name = "OnlyValid")
+        val first = buildValidRecord(name = "Alpha")
+        val second = buildValidRecord(name = "OnlyValid")
         val json = PasswordBackupExport.buildPayload(
-            state = PasswordsUiState.Records(meta, listOf(valid), corruptCount = 2),
+            state = PasswordsUiState.Records(
+                meta,
+                listOf(first, second),
+                corruptNames = listOf("Missing", "Bad")
+            ),
             deviceName = "Keyboard",
             exportedAt = "2026-12-26T13:14:15Z",
             base64 = base64
         )!!
-        val ids = Regex("\"id\": (\\d+)").findAll(json).map { it.groupValues[1].toInt() }.toList()
-        assertEquals(listOf(4), ids)
+        val names = Regex("\"name\": \"([^\"]+)\"").findAll(json)
+            .map { it.groupValues[1] }
+            .toList()
+        assertEquals(listOf("Alpha", "OnlyValid"), names)
+        assertFalse(json.contains("\"id\""))
         assertFalse(json.contains("corrupt"))
+        assertFalse(json.contains("Missing"))
+        assertFalse(json.contains("Bad"))
     }
 
     @Test

@@ -178,12 +178,12 @@ class PasswordNameRulesTest {
     @Test
     fun recordAnalysisIsKeyedByNameAndFlagsUnmanageableLegacyRows() {
         val records = listOf(
-            buildValidRecord(id = 1, name = " Alice "),
-            buildValidRecord(id = 2, name = "alice"),
-            buildValidRecord(id = 3, name = " Bob "),
-            buildValidRecord(id = 4, name = "meta"),
-            buildValidRecord(id = 5, name = "N".repeat(16)),
-            buildValidRecord(id = 6, name = "GoodKey")
+            buildRawVaultRecord(" Alice "),
+            buildRawVaultRecord("alice"),
+            buildRawVaultRecord(" Bob "),
+            buildRawVaultRecord("meta"),
+            buildRawVaultRecord("N".repeat(16)),
+            buildRawVaultRecord("GoodKey")
         )
         val infos = PasswordRecordNames.analyze(records)
         assertEquals(6, infos.size)
@@ -211,8 +211,8 @@ class PasswordNameRulesTest {
 
         assertEquals("GoodKey", infos[5].displayName)
         assertTrue(infos[5].manageable)
-        // Internal record id remains only for raw backup export, never a display title.
-        assertEquals(6, infos[5].record.id)
+        // Record identity is the plaintext name; no numeric ID exists on the model.
+        assertEquals("GoodKey", infos[5].record.name)
         assertFalse(infos[5].displayTitle.contains("ID"))
 
         assertEquals(
@@ -224,8 +224,8 @@ class PasswordNameRulesTest {
     @Test
     fun addAndRenameChecksMapToAdminValidationErrors() {
         val records = listOf(
-            buildValidRecord(id = 1, name = "Alice"),
-            buildValidRecord(id = 2, name = "Bob")
+            buildValidRecord(name = "Alice"),
+            buildValidRecord(name = "Bob")
         )
         assertEquals(
             PasswordAdminValidationError.DUPLICATE_NAME,
@@ -262,7 +262,7 @@ class PasswordNameRulesTest {
 
     @Test
     fun targetChecksRejectReservedInvalidAndAmbiguousDuplicateNames() {
-        val unique = listOf(buildValidRecord(id = 1, name = "Alice"))
+        val unique = listOf(buildValidRecord(name = "Alice"))
         assertNull(PasswordManagementValidation.targetNameError("Alice", unique))
         // Missing target is allowed through to firmware NOT_FOUND.
         assertNull(PasswordManagementValidation.targetNameError("Missing", unique))
@@ -280,8 +280,8 @@ class PasswordNameRulesTest {
         )
 
         val duplicates = listOf(
-            buildValidRecord(id = 1, name = "Alice"),
-            buildValidRecord(id = 2, name = "alice")
+            buildValidRecord(name = "Alice"),
+            buildValidRecord(name = "alice")
         )
         assertEquals(
             PasswordAdminValidationError.AMBIGUOUS_TARGET_NAME,
