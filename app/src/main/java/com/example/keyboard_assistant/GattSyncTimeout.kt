@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.example.keyboard_assistant
 
+import java.util.UUID
+
 /**
  * Bounded timeout values for BLE GATT operations used by the keyboard sync
  * and update paths.
@@ -62,6 +64,55 @@ object GattSyncErrors {
 
     fun pairingRequired(operation: String, status: Int): String =
         staleGatt("$operation failed: Bluetooth authentication/encryption is required (status=$status).")
+
+    fun syncDisconnect(): String =
+        staleGatt("Bluetooth connection was lost during sync.")
+
+    /**
+     * Returns a stale-GATT error message only when the unexpected disconnect
+     * interrupted an active sync attempt; otherwise null means ordinary
+     * [BleConnectionState.Disconnected] handling applies.
+     */
+    fun syncDisconnectErrorIfActive(syncWasActive: Boolean): String? =
+        if (syncWasActive) syncDisconnect() else null
+}
+
+/**
+ * Required GATT characteristic selection for a sync attempt. Read-only sync
+ * must not require update/write characteristics, because firmware without
+ * layout/macro write support is still readable.
+ */
+object GattSyncRequirements {
+    fun requiredCharacteristics(
+        layoutUuid: UUID,
+        layoutOffsetUuid: UUID,
+        keycodesUuid: UUID,
+        keycodesOffsetUuid: UUID,
+        macroCharUuid: UUID,
+        macroOffsetUuid: UUID,
+        layoutUpdateUuid: UUID,
+        macroIdUuid: UUID,
+        macroUpdateUuid: UUID,
+        pendingLayoutUpdate: Boolean,
+        pendingMacroUpdates: Boolean
+    ): List<Pair<String, UUID>> {
+        val required = mutableListOf(
+            "layout (0xDEF1)" to layoutUuid,
+            "layout offset (0xDEF2)" to layoutOffsetUuid,
+            "keycodes (0xDEF3)" to keycodesUuid,
+            "keycodes offset (0xDEF4)" to keycodesOffsetUuid,
+            "macro content (0xE002)" to macroCharUuid,
+            "macro offset (0xE003)" to macroOffsetUuid
+        )
+        if (pendingLayoutUpdate) {
+            required += "layout update (0xDFF1)" to layoutUpdateUuid
+        }
+        if (pendingMacroUpdates) {
+            required += "macro ID (0xE001)" to macroIdUuid
+            required += "macro update (0xE004)" to macroUpdateUuid
+        }
+        return required
+    }
 }
 
 /** Handle for cancelling exactly one scheduled timeout. */
@@ -161,7 +212,7 @@ class GattSyncWatchdog(
     private var generation = 0L
     private var active = false
     private var nextOperationId = 0L
-    private val operationTimers = mutableMapOf<OperationToken, GattTimeoutHandle>()
+    private val operationTimers = mutableMapOf<OperationToken, GattTimeoutSlot>()
     private val overallTimer = GattTimeoutSlot(scheduler)
     private val delayTimer = GattTimeoutSlot(scheduler)
 
@@ -202,11 +253,11 @@ class GattSyncWatchdog(
     ): OperationToken? {
         if (!isAttemptActive(attemptGeneration)) return null
         val token = OperationToken(attemptGeneration, ++nextOperationId)
-        var scheduled: GattTimeoutHandle? = null
-        scheduled = scheduler.schedule(timeoutMs) {
+        val slot = GattTimeoutSlot(scheduler)
+        operationTimers[token] = slot
+        slot.schedule(timeoutMs) {
             if (!isAttemptActive(attemptGeneration)) return@schedule
-            val current = scheduled
-            if (current == null || operationTimers[token] !== current) return@schedule
+            if (operationTimers[token] !== slot) return@schedule
             operationTimers.remove(token)
             if (onTimeout != null) {
                 onTimeout(token)
@@ -214,7 +265,6 @@ class GattSyncWatchdog(
                 transitionFailure(GattSyncErrors.timeout(name, timeoutMs))
             }
         }
-        operationTimers[token] = scheduled
         return token
     }
 
@@ -224,8 +274,8 @@ class GattSyncWatchdog(
      */
     fun completeOperation(token: OperationToken): Boolean {
         if (!isAttemptActive(token.generation)) return false
-        val handle = operationTimers.remove(token) ?: return false
-        handle.cancel()
+        val slot = operationTimers.remove(token) ?: return false
+        slot.cancel()
         return true
     }
 
@@ -235,8 +285,8 @@ class GattSyncWatchdog(
 
     fun failOperation(token: OperationToken, message: String): Boolean {
         if (!isAttemptActive(token.generation)) return false
-        val handle = operationTimers.remove(token) ?: return false
-        handle.cancel()
+        val slot = operationTimers.remove(token) ?: return false
+        slot.cancel()
         transitionFailure(message)
         return true
     }

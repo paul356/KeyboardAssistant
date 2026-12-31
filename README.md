@@ -163,11 +163,12 @@ stale-GATT hint:
 5. Scan, connect and retry sync.
 
 The App now bounds each GATT connection, MTU, service-discovery, read, write,
-offset, and update wait, and shows a forget/unpair + re-pair hint on timeout or
-missing GATT attributes instead of waiting indefinitely on SYNCHING. A single
-sync attempt also has an overall timeout. Re-pairing is the recovery for a stale
-cached GATT database; the App does not modify firmware or clear Android's
-Bluetooth cache automatically.
+offset, and update wait, and shows a forget/unpair + re-pair hint on timeout,
+missing GATT attributes, or connection loss during sync instead of waiting
+indefinitely on SYNCHING or silently returning to idle. A single sync attempt
+also has an overall timeout. Re-pairing is the recovery for a stale cached GATT
+database; the App does not modify firmware or clear Android's Bluetooth cache
+automatically.
 
 ## Requirements
 

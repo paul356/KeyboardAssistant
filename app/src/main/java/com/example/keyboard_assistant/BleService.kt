@@ -243,7 +243,7 @@ class BleService(private val context: Context) {
     fun connectToDevice(deviceAddress: String, deviceName: String? = null) {
         if (!hasRequiredPermissions()) {
             Log.e(TAG, "connectToDevice failed: Missing required permissions")
-            failSync("Missing permissions")
+            failSync(GattSyncErrors.staleGatt("Missing Bluetooth permissions."))
             return
         }
 
@@ -318,7 +318,7 @@ class BleService(private val context: Context) {
                         }
                     } else {
                         Log.w(TAG, "BLE-level disconnect not available, showing disconnect instructions")
-                        failSync("Device is already connected.")
+                        failSync(GattSyncErrors.staleGatt("Device is already connected."))
 
                         // Send intent to show disconnect instructions in the UI
                         sendDisconnectInstructionsIntent(deviceAddress, finalDeviceName)
@@ -332,7 +332,7 @@ class BleService(private val context: Context) {
             else -> {
                 // Unknown bond state
                 Log.e(TAG, "Unknown bond state: ${device.bondState} for device $deviceAddress")
-                failSync("Unknown bond state")
+                failSync(GattSyncErrors.staleGatt("Unknown bond state."))
             }
         }
     }
@@ -448,7 +448,7 @@ class BleService(private val context: Context) {
         connectDelaySlot.cancel()
         if (device == null) {
             Log.e(TAG, "connectToDevice failed: Device not found for address: $deviceAddress")
-            failSync("Device not found")
+            failSync(GattSyncErrors.staleGatt("Device not found."))
             return
         }
 
@@ -636,14 +636,21 @@ class BleService(private val context: Context) {
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.d(TAG, "Device disconnected: $deviceAddress")
+                val syncWasActive = syncWatchdog.isActive
                 cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
                 negotiatedMtu = PasswordAdminMtu.MIN_MTU
                 cancelAllSyncTimers()
                 clearSyncOperationState()
                 isBonding = false
                 pendingBondGatt = null
+                gattClosingForSyncFailure = gatt
                 bluetoothGatt = null
-                _connectionState.value = BleConnectionState.Disconnected
+                val disconnectError = GattSyncErrors.syncDisconnectErrorIfActive(syncWasActive)
+                _connectionState.value = if (disconnectError != null) {
+                    BleConnectionState.Error(disconnectError)
+                } else {
+                    BleConnectionState.Disconnected
+                }
 
                 // Clean up resources
                 try {
@@ -715,19 +722,19 @@ class BleService(private val context: Context) {
 
             val pendingLayoutUpdate = layoutUpdateData != null
             val pendingMacroUpdates = macroUpdateData.isNotEmpty()
-            val requiredCharacteristics = mutableListOf<Pair<String, UUID>>(
-                "layout (0xDEF1)" to layoutUuid,
-                "layout offset (0xDEF2)" to layoutOffsetUuid,
-                "keycodes (0xDEF3)" to keycodesUuid,
-                "keycodes offset (0xDEF4)" to keycodesOffsetUuid,
-                "layout update (0xDFF1)" to layoutUpdateUuid,
-                "macro content (0xE002)" to macroCharUuid,
-                "macro offset (0xE003)" to macroOffsetUuid
+            val requiredCharacteristics = GattSyncRequirements.requiredCharacteristics(
+                layoutUuid = layoutUuid,
+                layoutOffsetUuid = layoutOffsetUuid,
+                keycodesUuid = keycodesUuid,
+                keycodesOffsetUuid = keycodesOffsetUuid,
+                macroCharUuid = macroCharUuid,
+                macroOffsetUuid = macroOffsetUuid,
+                layoutUpdateUuid = layoutUpdateUuid,
+                macroIdUuid = macroIdUuid,
+                macroUpdateUuid = macroUpdateUuid,
+                pendingLayoutUpdate = pendingLayoutUpdate,
+                pendingMacroUpdates = pendingMacroUpdates
             )
-            if (pendingMacroUpdates) {
-                requiredCharacteristics += "macro ID (0xE001)" to macroIdUuid
-                requiredCharacteristics += "macro update (0xE004)" to macroUpdateUuid
-            }
             val missing = requiredCharacteristics.firstOrNull {
                 targetService.getCharacteristic(it.second) == null
             }
@@ -974,14 +981,14 @@ class BleService(private val context: Context) {
 
         if (!hasRequiredPermissions()) {
             Log.e(TAG, "startNextRead failed: Missing required permissions")
-            failSync("Missing permissions for read")
+            failSync(GattSyncErrors.staleGatt("Missing Bluetooth permissions for read."))
             return
         }
 
         val gatt = bluetoothGatt
         if (gatt == null) {
             Log.e(TAG, "startNextRead failed: BluetoothGatt is null")
-            failSync("Connection lost")
+            failSync(GattSyncErrors.staleGatt("Bluetooth connection was lost."))
             return
         }
 
@@ -1233,7 +1240,7 @@ class BleService(private val context: Context) {
                 ) {
                     val currentGatt = bluetoothGatt
                     if (currentGatt == null) {
-                        failSync("Connection lost")
+                        failSync(GattSyncErrors.staleGatt("Bluetooth connection was lost."))
                     } else {
                         readCharacteristicWithRetry(currentGatt, characteristic)
                     }
@@ -1399,7 +1406,7 @@ class BleService(private val context: Context) {
         val deviceAddress = getCurrentDeviceAddress()
         if (deviceAddress == null) {
             Log.e(TAG, "sendLayoutUpdate failed: Not connected")
-            failSync("Not connected")
+            failSync(GattSyncErrors.staleGatt("Device is not connected."))
             return
         }
 
@@ -1407,7 +1414,7 @@ class BleService(private val context: Context) {
         val gatt = bluetoothGatt
         if (gatt == null) {
             Log.e(TAG, "sendLayoutUpdate failed: GATT is null")
-            failSync("Not connected")
+            failSync(GattSyncErrors.staleGatt("Device is not connected."))
             return
         }
 
@@ -1616,7 +1623,7 @@ class BleService(private val context: Context) {
         val deviceAddress = getCurrentDeviceAddress()
         if (deviceAddress == null) {
             Log.e(TAG, "sendMacroUpdates failed: Not connected")
-            failSync("Not connected")
+            failSync(GattSyncErrors.staleGatt("Device is not connected."))
             return
         }
 
@@ -1653,7 +1660,7 @@ class BleService(private val context: Context) {
         val gatt = bluetoothGatt
         if (gatt == null) {
             Log.e(TAG, "startNextMacroUpdate failed: BluetoothGatt is null")
-            failSync("Connection lost")
+            failSync(GattSyncErrors.staleGatt("Bluetooth connection was lost."))
             return
         }
 
@@ -2473,8 +2480,13 @@ class BleService(private val context: Context) {
     }
 
     private fun failSync(message: String) {
-        Log.e(TAG, "GATT sync failure: $message")
-        if (syncWatchdog.failCurrent(message)) {
+        val fullMessage = if (message.contains(GattSyncErrors.STALE_GATT_HINT)) {
+            message
+        } else {
+            GattSyncErrors.staleGatt(message)
+        }
+        Log.e(TAG, "GATT sync failure: $fullMessage")
+        if (syncWatchdog.failCurrent(fullMessage)) {
             return
         }
         val currentState = _connectionState.value
@@ -2482,7 +2494,7 @@ class BleService(private val context: Context) {
             Log.d(TAG, "Ignoring duplicate sync failure while already in Error")
             return
         }
-        onSyncAttemptFailed(message)
+        onSyncAttemptFailed(fullMessage)
     }
 
     private fun onSyncAttemptFailed(message: String) {

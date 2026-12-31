@@ -6,8 +6,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 class GattOperationTimeoutTest {
 
@@ -48,6 +50,25 @@ class GattOperationTimeoutTest {
         }
 
         fun pendingCount(): Int = tasks.count { !it.cancelled }
+    }
+
+    private class SyncForDelayScheduler(
+        private val syncDelayMs: Long
+    ) : GattTimeoutScheduler {
+        private val delegate = FakeTimeoutScheduler()
+        var immediateSchedules = 0
+            private set
+
+        override fun schedule(delayMs: Long, action: () -> Unit): GattTimeoutHandle {
+            if (delayMs == syncDelayMs) {
+                immediateSchedules++
+                action()
+                return GattTimeoutHandle { }
+            }
+            return delegate.schedule(delayMs, action)
+        }
+
+        fun pendingCount(): Int = delegate.pendingCount()
     }
 
     @Test
@@ -309,12 +330,182 @@ class GattOperationTimeoutTest {
             GattSyncErrors.missingCharacteristic("keycodes (0xDEF3)"),
             GattSyncErrors.operationFailed("Writing layout update chunk", "status=133"),
             GattSyncErrors.retriesExhausted("Reading layout (0xDEF1)", 2, "read timed out"),
-            GattSyncErrors.pairingRequired("Reading layout (0xDEF1)", 5)
+            GattSyncErrors.pairingRequired("Reading layout (0xDEF1)", 5),
+            GattSyncErrors.syncDisconnect()
         )
         for (message in messages) {
             assertTrue(message, message.contains(GattSyncErrors.STALE_GATT_HINT))
             assertTrue(message, message.contains("forget/unpair"))
             assertTrue(message, message.contains("re-pair"))
         }
+    }
+
+    @Test
+    fun unexpectedDisconnectErrorsOnlyWhenSyncWasActive() {
+        assertNull(GattSyncErrors.syncDisconnectErrorIfActive(false))
+
+        val message = GattSyncErrors.syncDisconnectErrorIfActive(true)
+        assertNotNull(message)
+        assertTrue(message!!.contains("Bluetooth connection was lost during sync"))
+        assertTrue(message.contains(GattSyncErrors.STALE_GATT_HINT))
+    }
+
+    @Test
+    fun synchronousSchedulerOperationTimeoutFiresOnce() {
+        val scheduler = SyncForDelayScheduler(5_000L)
+        val failures = mutableListOf<String>()
+        val watchdog = GattSyncWatchdog(
+            scheduler = scheduler,
+            overallTimeoutMs = 60_000L,
+            onFailure = { failures += it }
+        )
+
+        val generation = watchdog.beginAttempt()
+        val token = watchdog.startOperation(generation, "Reading layout", 5_000L)
+
+        assertEquals(1, scheduler.immediateSchedules)
+        assertNotNull(token)
+        assertEquals(1, failures.size)
+        assertTrue(failures[0].contains("Reading layout timed out after 5000 ms"))
+        assertTrue(failures[0].contains(GattSyncErrors.STALE_GATT_HINT))
+        assertFalse(watchdog.isActive)
+
+        assertFalse(watchdog.completeOperation(token!!))
+        assertFalse(watchdog.completeOperation(token))
+        assertFalse(watchdog.failCurrent("duplicate failure"))
+        assertEquals(1, failures.size)
+        assertEquals(0, scheduler.pendingCount())
+    }
+
+    @Test
+    fun synchronousSchedulerTimeoutCallbackFiresOnce() {
+        val scheduler = SyncForDelayScheduler(5_000L)
+        val failures = mutableListOf<String>()
+        val watchdog = GattSyncWatchdog(
+            scheduler = scheduler,
+            overallTimeoutMs = 60_000L,
+            onFailure = { failures += it }
+        )
+
+        val generation = watchdog.beginAttempt()
+        var timeoutCallbacks = 0
+        val token = watchdog.startOperation(generation, "Reading layout", 5_000L) {
+            timeoutCallbacks++
+            watchdog.failCurrent("custom timeout failure")
+        }
+
+        assertEquals(1, scheduler.immediateSchedules)
+        assertEquals(1, timeoutCallbacks)
+        assertEquals(listOf("custom timeout failure"), failures)
+        assertFalse(watchdog.isActive)
+        assertFalse(watchdog.completeOperation(token!!))
+        assertFalse(watchdog.failCurrent("duplicate failure"))
+        assertEquals(1, timeoutCallbacks)
+        assertEquals(1, failures.size)
+    }
+
+    @Test
+    fun completedAndCancelledOperationsDoNotFireTimeouts() {
+        val scheduler = FakeTimeoutScheduler()
+        val failures = mutableListOf<String>()
+        val watchdog = GattSyncWatchdog(
+            scheduler = scheduler,
+            overallTimeoutMs = 60_000L,
+            onFailure = { failures += it }
+        )
+
+        val generation = watchdog.beginAttempt()
+        val completed = watchdog.startOperation(generation, "Completed read", 5_000L)!!
+        assertTrue(watchdog.completeOperation(completed))
+
+        val cancelled = watchdog.startOperation(generation, "Cancelled write", 5_000L)!!
+        watchdog.cancelOperation(cancelled)
+        assertFalse(watchdog.completeOperation(cancelled))
+
+        val failed = watchdog.startOperation(generation, "Failed operation", 5_000L)!!
+        assertTrue(watchdog.failOperation(failed, "explicit operation failure"))
+        assertEquals(listOf("explicit operation failure"), failures)
+
+        scheduler.advanceBy(60_000L)
+        assertEquals(1, failures.size)
+        assertFalse(watchdog.completeOperation(completed))
+        assertFalse(watchdog.completeOperation(failed))
+    }
+
+    private fun uuids(): Map<String, UUID> = mapOf(
+        "layout" to UUID.fromString("0000def1-0000-1000-8000-00805f9b34fb"),
+        "layoutOffset" to UUID.fromString("0000def2-0000-1000-8000-00805f9b34fb"),
+        "keycodes" to UUID.fromString("0000def3-0000-1000-8000-00805f9b34fb"),
+        "keycodesOffset" to UUID.fromString("0000def4-0000-1000-8000-00805f9b34fb"),
+        "layoutUpdate" to UUID.fromString("0000dff1-0000-1000-8000-00805f9b34fb"),
+        "macroId" to UUID.fromString("0000e001-0000-1000-8000-00805f9b34fb"),
+        "macroChar" to UUID.fromString("0000e002-0000-1000-8000-00805f9b34fb"),
+        "macroOffset" to UUID.fromString("0000e003-0000-1000-8000-00805f9b34fb"),
+        "macroUpdate" to UUID.fromString("0000e004-0000-1000-8000-00805f9b34fb")
+    )
+
+    private fun requiredFor(
+        pendingLayoutUpdate: Boolean,
+        pendingMacroUpdates: Boolean
+    ): List<Pair<String, UUID>> {
+        val u = uuids()
+        return GattSyncRequirements.requiredCharacteristics(
+            layoutUuid = u.getValue("layout"),
+            layoutOffsetUuid = u.getValue("layoutOffset"),
+            keycodesUuid = u.getValue("keycodes"),
+            keycodesOffsetUuid = u.getValue("keycodesOffset"),
+            macroCharUuid = u.getValue("macroChar"),
+            macroOffsetUuid = u.getValue("macroOffset"),
+            layoutUpdateUuid = u.getValue("layoutUpdate"),
+            macroIdUuid = u.getValue("macroId"),
+            macroUpdateUuid = u.getValue("macroUpdate"),
+            pendingLayoutUpdate = pendingLayoutUpdate,
+            pendingMacroUpdates = pendingMacroUpdates
+        )
+    }
+
+    @Test
+    fun readOnlySyncDoesNotRequireWriteCharacteristics() {
+        val u = uuids()
+        val requiredUuids = requiredFor(
+            pendingLayoutUpdate = false,
+            pendingMacroUpdates = false
+        ).map { it.second }.toSet()
+
+        assertTrue(requiredUuids.contains(u.getValue("layout")))
+        assertTrue(requiredUuids.contains(u.getValue("layoutOffset")))
+        assertTrue(requiredUuids.contains(u.getValue("keycodes")))
+        assertTrue(requiredUuids.contains(u.getValue("keycodesOffset")))
+        assertTrue(requiredUuids.contains(u.getValue("macroChar")))
+        assertTrue(requiredUuids.contains(u.getValue("macroOffset")))
+        assertFalse(requiredUuids.contains(u.getValue("layoutUpdate")))
+        assertFalse(requiredUuids.contains(u.getValue("macroId")))
+        assertFalse(requiredUuids.contains(u.getValue("macroUpdate")))
+    }
+
+    @Test
+    fun pendingLayoutUpdateRequiresLayoutUpdateCharacteristic() {
+        val u = uuids()
+        val requiredUuids = requiredFor(
+            pendingLayoutUpdate = true,
+            pendingMacroUpdates = false
+        ).map { it.second }.toSet()
+
+        assertTrue(requiredUuids.contains(u.getValue("layoutUpdate")))
+        assertFalse(requiredUuids.contains(u.getValue("macroId")))
+        assertFalse(requiredUuids.contains(u.getValue("macroUpdate")))
+    }
+
+    @Test
+    fun pendingMacroUpdatesRequireMacroWriteCharacteristics() {
+        val u = uuids()
+        val requiredUuids = requiredFor(
+            pendingLayoutUpdate = false,
+            pendingMacroUpdates = true
+        ).map { it.second }.toSet()
+
+        assertTrue(requiredUuids.contains(u.getValue("macroId")))
+        assertTrue(requiredUuids.contains(u.getValue("macroUpdate")))
+        assertFalse(requiredUuids.contains(u.getValue("layoutUpdate")))
     }
 }
