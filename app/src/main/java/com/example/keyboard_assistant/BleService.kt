@@ -88,10 +88,10 @@ class BleService(private val context: Context) {
     private var macroUpdateData: Map<Int, String> = emptyMap() // macroId -> content
     private var macroUpdateQueue = mutableListOf<Int>() // Queue of macro IDs to update
     private var currentMacroUpdating: Int? = null
+    private var macroUpdatesDeferred = false
 
     // Security and connection flags
     private var isBonding = false
-    private var readRetryCount = 0
 
     // Password vault backup state
     private class PendingPasswordOperation(
@@ -130,14 +130,40 @@ class BleService(private val context: Context) {
     private var negotiatedMtu = PasswordAdminMtu.MIN_MTU
 
     // Constants - Optimized for faster response
-    private val READ_TIMEOUT_MS = 5000L  // Reduced from 15000ms to 5000ms
     private val MAX_MTU_SIZE = 512
-    private val BOND_TIMEOUT_MS = 10000L // Reduced from 20000ms to 10000ms
-    private val MAX_READ_RETRIES = 2     // Reduced from 3 to 2
+    private val READ_TIMEOUT_MS = GattSyncTimeouts.CHARACTERISTIC_READ_TIMEOUT_MS
+    private val MAX_READ_RETRIES = GattSyncTimeouts.MAX_READ_RETRIES
     private val PASSWORD_BACKUP_IDLE_TIMEOUT_MS = 10000L
     private val PASSWORD_BACKUP_DRAIN_TIMEOUT_MS = 5000L
 
     private val handler = Handler(Looper.getMainLooper())
+    private val timeoutScheduler = GattTimeoutScheduler { delayMs, action ->
+        val runnable = Runnable { action() }
+        handler.postDelayed(runnable, delayMs)
+        GattTimeoutHandle { handler.removeCallbacks(runnable) }
+    }
+    private val syncWatchdog = GattSyncWatchdog(
+        scheduler = timeoutScheduler,
+        overallTimeoutMs = GattSyncTimeouts.OVERALL_SYNC_TIMEOUT_MS,
+        onFailure = { message -> onSyncAttemptFailed(message) }
+    )
+
+    // Bounded sync/update operation state. Each async GATT call stores the
+    // watchdog token for the operation it belongs to so a timed-out or stale
+    // callback can be ignored safely.
+    private val readRetryBudget = GattRetryBudget(GattSyncTimeouts.MAX_READ_RETRIES)
+    private var activeConnectionToken: GattSyncWatchdog.OperationToken? = null
+    private var activeMtuToken: GattSyncWatchdog.OperationToken? = null
+    private var activeDiscoveryToken: GattSyncWatchdog.OperationToken? = null
+    private var activeOffsetWriteToken: GattSyncWatchdog.OperationToken? = null
+    private var activeReadToken: GattSyncWatchdog.OperationToken? = null
+    private var activeLayoutWriteToken: GattSyncWatchdog.OperationToken? = null
+    private var activeMacroIdWriteToken: GattSyncWatchdog.OperationToken? = null
+    private var activeMacroWriteToken: GattSyncWatchdog.OperationToken? = null
+    private val bondTimeoutSlot = GattTimeoutSlot(timeoutScheduler)
+    private val connectDelaySlot = GattTimeoutSlot(timeoutScheduler)
+    private var pendingBondGatt: BluetoothGatt? = null
+    private var gattClosingForSyncFailure: BluetoothGatt? = null
 
     init {
         bluetoothScanner = bluetoothAdapter.bluetoothLeScanner
@@ -217,9 +243,13 @@ class BleService(private val context: Context) {
     fun connectToDevice(deviceAddress: String, deviceName: String? = null) {
         if (!hasRequiredPermissions()) {
             Log.e(TAG, "connectToDevice failed: Missing required permissions")
-            _connectionState.value = BleConnectionState.Error("Missing permissions")
+            failSync(GattSyncErrors.staleGatt("Missing Bluetooth permissions."))
             return
         }
+
+        // A new connection attempt supersedes any previous sync timers/tokens.
+        cancelAllSyncTimers()
+        clearSyncOperationState()
 
         Log.d(TAG, "Attempting to connect to device: $deviceAddress (name: $deviceName)")
 
@@ -242,20 +272,14 @@ class BleService(private val context: Context) {
                 if (bondResult) {
                     Log.d(TAG, "Bond creation initiated successfully")
 
-                    // Set a timeout for bonding - if bonding doesn't complete in time, we'll consider it failed
-                    handler.postDelayed({
-                        if (isBonding) {
-                            Log.w(TAG, "Bonding timeout after ${BOND_TIMEOUT_MS}ms")
-                            isBonding = false
-                            _connectionState.value = BleConnectionState.Error("Pairing timeout. Please try again.")
-                        }
-                    }, BOND_TIMEOUT_MS)
+                    // Set a bounded timeout for bonding; cleared when bonding completes
+                    scheduleBondTimeout("Pairing timed out. Please try again.")
 
                     // Do not initiate connection here - wait for the bond state change receiver
                     // The connection will be initiated in handleBondStateChanged when bonding is successful
                 } else {
                     Log.e(TAG, "Failed to initiate bonding process")
-                    _connectionState.value = BleConnectionState.Error("Failed to initiate pairing")
+                    failSync(GattSyncErrors.staleGatt("Failed to initiate pairing."))
                     isBonding = false
                 }
 
@@ -269,14 +293,8 @@ class BleService(private val context: Context) {
                 _connectionState.value = BleConnectionState.Connecting(deviceAddress, finalDeviceName)
                 isBonding = true
 
-                // Set a timeout for bonding
-                handler.postDelayed({
-                    if (isBonding) {
-                        Log.w(TAG, "Bonding timeout after ${BOND_TIMEOUT_MS}ms")
-                        isBonding = false
-                        _connectionState.value = BleConnectionState.Error("Pairing in progress timeout. Please try again.")
-                    }
-                }, BOND_TIMEOUT_MS)
+                // Set a bounded timeout for bonding
+                scheduleBondTimeout("Pairing in progress timed out. Please try again.")
 
                 // Return early as we're waiting for bonding to complete
                 return
@@ -294,13 +312,13 @@ class BleService(private val context: Context) {
                         Log.d(TAG, "Successfully initiated BLE-level disconnection, waiting before reconnection...")
 
                         // Wait for BLE disconnection to complete before attempting app-level connection
-                        handler.postDelayed({
+                        connectDelaySlot.schedule(2000) {
                             Log.d(TAG, "Retrying connection after BLE-level disconnection")
                             initiateAppLevelConnection(device, deviceAddress, finalDeviceName)
-                        }, 2000) // Wait 2 seconds for disconnection to complete
+                        }
                     } else {
                         Log.w(TAG, "BLE-level disconnect not available, showing disconnect instructions")
-                        _connectionState.value = BleConnectionState.Error("Device is already connected.")
+                        failSync(GattSyncErrors.staleGatt("Device is already connected."))
 
                         // Send intent to show disconnect instructions in the UI
                         sendDisconnectInstructionsIntent(deviceAddress, finalDeviceName)
@@ -314,7 +332,7 @@ class BleService(private val context: Context) {
             else -> {
                 // Unknown bond state
                 Log.e(TAG, "Unknown bond state: ${device.bondState} for device $deviceAddress")
-                _connectionState.value = BleConnectionState.Error("Unknown bond state")
+                failSync(GattSyncErrors.staleGatt("Unknown bond state."))
             }
         }
     }
@@ -427,39 +445,47 @@ class BleService(private val context: Context) {
     private fun initiateAppLevelConnection(device: BluetoothDevice?, deviceAddress: String, finalDeviceName: String) {
         // Update state to connecting with device name
         _connectionState.value = BleConnectionState.Connecting(deviceAddress, finalDeviceName)
-
-        if (device != null) {
-            try {
-                Log.d(TAG, "Initiating GATT connection to ${device.address}")
-                // Connect with the appropriate transport method
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-                } else {
-                    device.connectGatt(context, false, gattCallback)
-                }
-
-                // Add a connection timeout - reduced to 5 seconds
-                handler.postDelayed({
-                    if (_connectionState.value is BleConnectionState.Connecting) {
-                        Log.e(TAG, "Connection timeout after 5 seconds for device: $deviceAddress")
-                        _connectionState.value = BleConnectionState.Error("Connection timeout")
-
-                        // Clean up GATT connection
-                        bluetoothGatt?.close()
-                        bluetoothGatt = null
-                    }
-                }, 5000) // 5 second timeout (reduced from 10 seconds)
-
-                // No need to check for bonding here, as we've already done that in connectToDevice
-                Log.d(TAG, "Device ${device.address} is already bonded, proceeding with connection")
-
-            } catch (e: Exception) {
-                Log.e(TAG, "connectToDevice failed with exception: ${e.message}", e)
-                _connectionState.value = BleConnectionState.Error("Connection error: ${e.message}")
-            }
-        } else {
+        connectDelaySlot.cancel()
+        if (device == null) {
             Log.e(TAG, "connectToDevice failed: Device not found for address: $deviceAddress")
-            _connectionState.value = BleConnectionState.Error("Device not found")
+            failSync(GattSyncErrors.staleGatt("Device not found."))
+            return
+        }
+
+        bondTimeoutSlot.cancel()
+        pendingBondGatt = null
+        gattClosingForSyncFailure = null
+        val generation = beginSyncAttempt()
+        Log.d(TAG, "Initiating GATT connection to ${device.address}")
+
+        val gatt = try {
+            // Connect with the appropriate transport method
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                device.connectGatt(context, false, gattCallback)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "connectToDevice failed with exception: ${e.message}", e)
+            failSync(GattSyncErrors.staleGatt("Connection error: ${e.message ?: "unknown"}."))
+            return
+        }
+
+        if (gatt == null) {
+            Log.e(TAG, "connectGatt returned null for device: $deviceAddress")
+            failSync(GattSyncErrors.staleGatt("Connection could not be started."))
+            return
+        }
+
+        bluetoothGatt = gatt
+        activeConnectionToken = syncWatchdog.startOperation(
+            generation,
+            "Bluetooth connection",
+            GattSyncTimeouts.CONNECTION_TIMEOUT_MS
+        )
+        if (activeConnectionToken == null) {
+            Log.e(TAG, "Failed to arm connection timeout for device: $deviceAddress")
+            failSync(GattSyncErrors.staleGatt("Connection could not be started."))
         }
     }
 
@@ -467,9 +493,16 @@ class BleService(private val context: Context) {
     fun disconnect() {
         if (!hasRequiredPermissions()) return
 
-        bluetoothGatt?.disconnect()
-        bluetoothGatt?.close()
+        val gatt = bluetoothGatt
         bluetoothGatt = null
+        gattClosingForSyncFailure = null
+        cancelAllSyncTimers()
+        try {
+            gatt?.disconnect()
+            gatt?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing GATT during disconnect: ${e.message}")
+        }
 
         // Clear all operation state variables
         clearAllOperationState()
@@ -519,61 +552,130 @@ class BleService(private val context: Context) {
             val deviceAddress = gatt.device.address
             Log.d(TAG, "onConnectionStateChange: status=$status, newState=$newState, address=$deviceAddress")
 
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    Log.d(TAG, "Device successfully connected: $deviceAddress")
-                    // Check bond state before proceeding
-                    val bondState = gatt.device.bondState
-                    Log.d(TAG, "Device bond state: $bondState")
+            if (gattClosingForSyncFailure === gatt) {
+                Log.d(TAG, "Ignoring connection-state callback for GATT closed after sync failure")
+                try {
+                    gatt.close()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error closing failed GATT: ${e.message}")
+                }
+                return
+            }
 
-                    if (bondState == BluetoothDevice.BOND_BONDED) {
+            val currentGatt = bluetoothGatt
+            if (currentGatt == null) {
+                // The app already released this connection (disconnect/timeout).
+                if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    try {
+                        gatt.close()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error closing released GATT: ${e.message}")
+                    }
+                }
+                return
+            }
+            if (currentGatt !== gatt) {
+                Log.d(TAG, "Ignoring stale GATT callback for old connection: $deviceAddress")
+                try {
+                    gatt.close()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error closing stale GATT: ${e.message}")
+                }
+                return
+            }
+
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "Connection state change failed: status=$status, newState=$newState, address=$deviceAddress")
+                cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
+                failSync(GattSyncErrors.staleGatt("Bluetooth connection failed (status=$status)."))
+                return
+            }
+
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                Log.d(TAG, "Device successfully connected: $deviceAddress")
+                val connectionToken = activeConnectionToken
+                activeConnectionToken = null
+                if (connectionToken == null || !syncWatchdog.completeOperation(connectionToken)) {
+                    Log.d(TAG, "Ignoring stale connection success callback for $deviceAddress")
+                    return
+                }
+
+                // Check bond state before proceeding
+                val bondState = gatt.device.bondState
+                Log.d(TAG, "Device bond state: $bondState")
+
+                when (bondState) {
+                    BluetoothDevice.BOND_BONDED -> {
                         Log.d(TAG, "Device is bonded, proceeding with MTU request")
                         isBonding = false
+                        bondTimeoutSlot.cancel()
+                        pendingBondGatt = null
+                        requestMtuAndAwait(gatt)
+                    }
 
-                        // Request larger MTU to handle larger characteristic values
-                        gatt.requestMtu(MAX_MTU_SIZE)
-
-                    } else if (bondState == BluetoothDevice.BOND_BONDING) {
+                    BluetoothDevice.BOND_BONDING -> {
                         Log.d(TAG, "Device is currently bonding, waiting...")
                         isBonding = true
-                        // Wait for bonding to complete
-                    } else {
+                        pendingBondGatt = gatt
+                        scheduleBondTimeout("Pairing in progress timed out. Please try again.")
+                    }
+
+                    else -> {
                         Log.d(TAG, "Device not bonded, attempting to create bond")
-                        // Try creating a bond if not already bonded
                         val bondResult = gatt.device.createBond()
                         if (bondResult) {
                             Log.d(TAG, "Bond creation initiated")
                             isBonding = true
+                            pendingBondGatt = gatt
+                            scheduleBondTimeout("Pairing timed out. Please try again.")
                         } else {
                             Log.w(TAG, "Bond creation failed, proceeding without bonding")
-                            // Proceed without bonding if createBond fails
-                            gatt.requestMtu(MAX_MTU_SIZE)
+                            requestMtuAndAwait(gatt)
                         }
                     }
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    Log.d(TAG, "Device disconnected: $deviceAddress")
-                    cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
-                    negotiatedMtu = PasswordAdminMtu.MIN_MTU
-                    _connectionState.value = BleConnectionState.Disconnected
-                    isBonding = false
-
-                    // Clean up resources
-                    gatt.close()
                 }
-            } else {
-                Log.e(TAG, "Connection state change failed: status=$status, newState=$newState, address=$deviceAddress")
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                Log.d(TAG, "Device disconnected: $deviceAddress")
+                val syncWasActive = syncWatchdog.isActive
                 cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
                 negotiatedMtu = PasswordAdminMtu.MIN_MTU
-                gatt.close()
-                _connectionState.value = BleConnectionState.Error("Connection error: $status")
+                cancelAllSyncTimers()
+                clearSyncOperationState()
+                isBonding = false
+                pendingBondGatt = null
+                gattClosingForSyncFailure = gatt
+                bluetoothGatt = null
+                val disconnectError = GattSyncErrors.syncDisconnectErrorIfActive(syncWasActive)
+                _connectionState.value = if (disconnectError != null) {
+                    BleConnectionState.Error(disconnectError)
+                } else {
+                    BleConnectionState.Disconnected
+                }
+
+                // Clean up resources
+                try {
+                    gatt.close()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error closing disconnected GATT: ${e.message}")
+                }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (!isCurrentGatt(gatt)) {
+                Log.d(TAG, "Ignoring stale onMtuChanged callback")
+                return
+            }
+            val token = activeMtuToken
+            activeMtuToken = null
+            if (token == null || !syncWatchdog.completeOperation(token)) {
+                Log.d(TAG, "Ignoring timed-out onMtuChanged callback")
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "MTU change failed: status=$status")
                 negotiatedMtu = PasswordAdminMtu.MIN_MTU
-                _connectionState.value = BleConnectionState.Error("MTU change failed: $status")
+                failSync(GattSyncErrors.staleGatt("Bluetooth MTU negotiation failed (status=$status)."))
                 return
             }
             negotiatedMtu = mtu
@@ -583,61 +685,103 @@ class BleService(private val context: Context) {
             _connectionState.value = BleConnectionState.DiscoveringServices(deviceAddress, deviceName)
 
             // Discover services after MTU is negotiated
-            gatt.discoverServices()
+            startServiceDiscovery(gatt)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             val deviceAddress = gatt.device.address
+            if (!isCurrentGatt(gatt)) {
+                Log.d(TAG, "Ignoring stale onServicesDiscovered callback")
+                return
+            }
+            val token = activeDiscoveryToken
+            activeDiscoveryToken = null
+            if (token == null || !syncWatchdog.completeOperation(token)) {
+                Log.d(TAG, "Ignoring timed-out onServicesDiscovered callback")
+                return
+            }
 
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                bluetoothGatt = gatt
-
-                // Look specifically for our target service
-                val targetService = gatt.getService(serviceUuid)
-                if (targetService != null) {
-                    // Layout/macro reads take priority over any password backup read.
-                    cancelPendingPasswordOperation("Keyboard sync started", clearInFlight = true)
-
-                    // Check characteristics
-                    val layoutCharacteristic = targetService.getCharacteristic(layoutUuid)
-                    val keycodesCharacteristic = targetService.getCharacteristic(keycodesUuid)
-                    val layoutUpdateCharacteristic = targetService.getCharacteristic(layoutUpdateUuid)
-                    val macroCharacteristic = targetService.getCharacteristic(macroCharUuid)
-
-                    // Reset buffers and queues
-                    readingByteBuffer.clear()
-                    Log.d(TAG, "Cleared readingByteBuffer during service discovery")
-                    characteristicReadQueue.clear()
-                    characteristicReadQueue.add(layoutUuid)
-                    characteristicReadQueue.add(keycodesUuid)
-                    characteristicReadQueue.add(macroCharUuid)
-
-                    // If we have pending layout updates, process them
-                    if (layoutUpdateData != null && layoutUpdateCharacteristic != null) {
-                        // Clear any characteristic reading state before starting layout update
-                        characteristicReadQueue.clear()
-                        currentReading = null
-                        sendLayoutUpdateChunks(gatt, layoutUpdateCharacteristic)
-                    }
-                    // If we have pending macro updates, process them  
-                    else if (macroUpdateData.isNotEmpty()) {
-                        // Clear read state before starting macro updates
-                        characteristicReadQueue.clear()
-                        currentReading = null
-                        macroUpdateQueue.clear()
-                        macroUpdateQueue.addAll(macroUpdateData.keys)
-                        startNextMacroUpdate()
-                    } else {
-                        // Otherwise start normal characteristic read
-                        startNextRead()
-                    }
-                } else {
-                    Log.e(TAG, "Target service not found. Available services:")
-                    _connectionState.value = BleConnectionState.Error("Target service not found")
-                }
-            } else {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Service discovery failed: status=$status")
-                _connectionState.value = BleConnectionState.Error("Service discovery failed: $status")
+                failSync(GattSyncErrors.staleGatt("GATT service discovery failed (status=$status)."))
+                return
+            }
+
+            bluetoothGatt = gatt
+
+            // Look specifically for our target service
+            val targetService = gatt.getService(serviceUuid)
+            if (targetService == null) {
+                Log.e(TAG, "Target service not found. Available services: ${gatt.services.map { it.uuid }}")
+                failSync(GattSyncErrors.missingService())
+                return
+            }
+
+            // Layout/macro reads take priority over any password backup read.
+            cancelPendingPasswordOperation("Keyboard sync started", clearInFlight = true)
+
+            val pendingLayoutUpdate = layoutUpdateData != null
+            val pendingMacroUpdates = macroUpdateData.isNotEmpty()
+            val requiredCharacteristics = GattSyncRequirements.requiredCharacteristics(
+                layoutUuid = layoutUuid,
+                layoutOffsetUuid = layoutOffsetUuid,
+                keycodesUuid = keycodesUuid,
+                keycodesOffsetUuid = keycodesOffsetUuid,
+                macroCharUuid = macroCharUuid,
+                macroOffsetUuid = macroOffsetUuid,
+                layoutUpdateUuid = layoutUpdateUuid,
+                macroIdUuid = macroIdUuid,
+                macroUpdateUuid = macroUpdateUuid,
+                pendingLayoutUpdate = pendingLayoutUpdate,
+                pendingMacroUpdates = pendingMacroUpdates
+            )
+            val missing = requiredCharacteristics.firstOrNull {
+                targetService.getCharacteristic(it.second) == null
+            }
+            if (missing != null) {
+                Log.e(TAG, "Missing required characteristic ${missing.first} (${missing.second}) after service discovery")
+                failSync(GattSyncErrors.missingCharacteristic("${missing.first} (${missing.second})"))
+                return
+            }
+
+            // Reset buffers and queues
+            readingByteBuffer.clear()
+            Log.d(TAG, "Cleared readingByteBuffer during service discovery")
+            characteristicReadQueue.clear()
+            currentReading = null
+            pendingOffsetWrite = false
+            currentOffset = 0
+            readRetryBudget.reset()
+            activeReadToken = null
+            activeOffsetWriteToken = null
+            activeLayoutWriteToken = null
+            activeMacroIdWriteToken = null
+            activeMacroWriteToken = null
+
+            val layoutUpdateCharacteristic = targetService.getCharacteristic(layoutUpdateUuid)
+
+            // If we have pending layout updates, process them
+            if (pendingLayoutUpdate && layoutUpdateCharacteristic != null) {
+                // Clear any characteristic reading state before starting layout update
+                characteristicReadQueue.clear()
+                currentReading = null
+                macroUpdatesDeferred = pendingMacroUpdates
+                sendLayoutUpdateChunks(gatt, layoutUpdateCharacteristic)
+            }
+            // If we have pending macro updates, process them
+            else if (pendingMacroUpdates) {
+                // Clear read state before starting macro updates
+                characteristicReadQueue.clear()
+                currentReading = null
+                macroUpdateQueue.clear()
+                macroUpdateQueue.addAll(macroUpdateData.keys)
+                startNextMacroUpdate()
+            } else {
+                // Otherwise start normal characteristic read
+                characteristicReadQueue.add(layoutUuid)
+                characteristicReadQueue.add(keycodesUuid)
+                characteristicReadQueue.add(macroCharUuid)
+                startNextRead()
             }
         }
 
@@ -694,27 +838,24 @@ class BleService(private val context: Context) {
             status: Int
         ) {
             val deviceAddress = gatt.device.address
-            handler.removeCallbacksAndMessages(null) // Remove timeout handler
-
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                // Handle read failures with same error recovery as regular reads
-                if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
-                    status == 0x85 /* GATT_INSUFFICIENT_ENCRYPTION */ ||
-                    status == 0x86 /* Bonding required */) {
-                    Log.w(TAG, "Read requires authentication/encryption/bonding. Status: $status")
-                    Log.e(TAG, "Device is not properly bonded. Cannot read characteristic")
-                    // Skip this characteristic and continue with next
-                    currentReading = null
-                    startNextRead()
-                    return
-                }
+            if (!isCurrentGatt(gatt)) {
+                Log.d(TAG, "Ignoring stale characteristic read callback after failure")
+                return
+            }
+            if (currentReading != characteristic.uuid) {
+                Log.d(TAG, "Ignoring unexpected characteristic read callback: ${characteristic.uuid}")
+                return
+            }
+            val token = activeReadToken
+            activeReadToken = null
+            if (token == null || !syncWatchdog.completeOperation(token)) {
+                Log.d(TAG, "Ignoring timed-out/stale characteristic read callback: ${characteristic.uuid}")
+                return
             }
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
-
                 // Get data using the modern API (using read operation result from callback)
                 // If value is null, we need to read it directly from the GATT operation
-                // Fix: We need to get the characteristic value when the value parameter is null
                 val data = value ?: characteristic.value ?: ByteArray(0)
 
                 // Add the data to our buffer
@@ -743,32 +884,17 @@ class BleService(private val context: Context) {
                 }
 
                 // Process the data and move to next characteristic
-                finalizeCharacteristicRead(characteristic)
+                finalizeCharacteristicRead(characteristic, data)
             } else if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
                        status == 0x85 /* GATT_INSUFFICIENT_ENCRYPTION */ ||
                        status == 0x86 /* Bonding required */) {
 
                 Log.w(TAG, "Characteristic read requires authentication/encryption/bonding. Status: $status")
                 Log.e(TAG, "Device is not properly bonded. Cannot read characteristic ${characteristic.uuid}")
-
-                // Skip this read attempt instead of trying to bond during read
-                currentReading = null
-                startNextRead()
+                failSync(GattSyncErrors.pairingRequired("Reading ${characteristicLabel(characteristic.uuid)}", status))
             } else {
                 Log.e(TAG, "Characteristic read failed. UUID: ${characteristic.uuid}, status: $status")
-                // Retry logic for failed reads
-                if (readRetryCount < MAX_READ_RETRIES) {
-                    Log.w(TAG, "Retrying characteristic read. Attempt ${readRetryCount + 1}/${MAX_READ_RETRIES}")
-                    handler.postDelayed({
-                        readRetryCount++
-                        readCharacteristicWithRetry(gatt, characteristic)
-                    }, 1000)
-                } else {
-                    Log.e(TAG, "Max read retries reached for characteristic: ${characteristic.uuid}")
-                    // Move to next characteristic
-                    currentReading = null
-                    startNextRead()
-                }
+                retryOrFailRead(gatt, characteristic, "GATT read failed (status=$status)")
             }
         }
 
@@ -781,122 +907,55 @@ class BleService(private val context: Context) {
                 handlePasswordWriteResult(gatt, characteristic, status)
                 return
             }
-            val deviceAddress = gatt.device.address
+            if (!isCurrentGatt(gatt)) {
+                Log.d(TAG, "Ignoring stale characteristic write callback after failure: ${characteristic.uuid}")
+                return
+            }
 
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                // Check if this is a layout update chunk
-                if (characteristic.uuid == layoutUpdateUuid) {
-                    Log.d(TAG, "Layout update chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size} write successful")
-                    // Send next chunk if available
-                    if (currentUpdateChunkIndex < updateChunks.size - 1) {
-                        currentUpdateChunkIndex++
-                        Log.d(TAG, "Moving to next chunk: ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
-
-                        // Update the state with current chunk information
-                        _connectionState.value = BleConnectionState.UpdatingLayout(
-                            deviceAddress = deviceAddress,
-                            deviceName = getCurrentDeviceName(),
-                            currentChunk = currentUpdateChunkIndex + 1,
-                            totalChunks = updateChunks.size
-                        )
-
-                        sendNextUpdateChunk(gatt, characteristic)
-                    } else {
-                        // All chunks sent successfully
-                        Log.d(TAG, "All layout update chunks sent successfully!")
-                        layoutUpdateData = null
-                        updateChunks.clear()
-                        currentUpdateChunkIndex = 0
-
-                        // Add 500ms delay before refreshing layout data
-                        Log.d(TAG, "Layout update complete, waiting 500ms before refreshing layout data...")
-                        handler.postDelayed({
-                            Log.d(TAG, "Starting layout data refresh after delay...")
-                            characteristicReadQueue.add(layoutUuid)
-                            startNextRead()
-                        }, 500)
+            val uuid = characteristic.uuid
+            when {
+                uuid == layoutUpdateUuid && activeLayoutWriteToken != null -> {
+                    val token = activeLayoutWriteToken
+                    activeLayoutWriteToken = null
+                    if (token == null || !syncWatchdog.completeOperation(token)) {
+                        Log.d(TAG, "Ignoring timed-out layout update write callback")
+                        return
                     }
+                    handleLayoutUpdateWriteResult(gatt, characteristic, status)
                 }
-                // Check if this was an offset write before a read
-                else if (pendingOffsetWrite &&
-                    (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid || characteristic.uuid == macroOffsetUuid)) {
 
-                    pendingOffsetWrite = false
-
-                    // Determine which data characteristic to read based on which offset was written
-                    val dataCharUuid = when (characteristic.uuid) {
-                        layoutOffsetUuid -> layoutUuid
-                        keycodesOffsetUuid -> keycodesUuid
-                        macroOffsetUuid -> macroCharUuid
-                        else -> null
+                pendingOffsetWrite &&
+                    (uuid == layoutOffsetUuid || uuid == keycodesOffsetUuid || uuid == macroOffsetUuid) -> {
+                    val token = activeOffsetWriteToken
+                    activeOffsetWriteToken = null
+                    if (token == null || !syncWatchdog.completeOperation(token)) {
+                        Log.d(TAG, "Ignoring timed-out offset write callback: $uuid")
+                        return
                     }
+                    handleOffsetWriteResult(gatt, uuid, status)
+                }
 
-                    if (dataCharUuid != null) {
-                        val service = gatt.getService(serviceUuid)
-                        if (service != null) {
-                            val dataChar = service.getCharacteristic(dataCharUuid)
-                            if (dataChar != null) {
-                                val readResult = gatt.readCharacteristic(dataChar)
+                uuid == macroIdUuid && activeMacroIdWriteToken != null -> {
+                    val token = activeMacroIdWriteToken
+                    activeMacroIdWriteToken = null
+                    if (token == null || !syncWatchdog.completeOperation(token)) {
+                        Log.d(TAG, "Ignoring timed-out macro ID write callback")
+                        return
+                    }
+                    handleMacroIdWriteResult(gatt, status)
+                }
 
-                                if (!readResult) {
-                                    currentReading = null
-                                    startNextRead()
-                                }
-                            } else {
-                                currentReading = null
-                                startNextRead()
-                            }
-                        } else {
-                            currentReading = null
-                            startNextRead()
-                        }
-                    } else {
-                        currentReading = null
-                        startNextRead()
+                uuid == macroUpdateUuid && activeMacroWriteToken != null -> {
+                    val token = activeMacroWriteToken
+                    activeMacroWriteToken = null
+                    if (token == null || !syncWatchdog.completeOperation(token)) {
+                        Log.d(TAG, "Ignoring timed-out macro content write callback")
+                        return
                     }
+                    handleMacroContentWriteResult(gatt, status)
                 }
-                // Check if this was a macro ID write for updating
-                else if (characteristic.uuid == macroIdUuid && pendingMacroUpdateCallback != null) {
-                    Log.d(TAG, "Macro ID write successful for updating")
-                    handler.removeCallbacksAndMessages(null) // Clear timeout
-                    val callback = pendingMacroUpdateCallback!!
-                    pendingMacroUpdateCallback = null
-                    callback(true)
-                }
-                // Check if this was a macro content update
-                else if (characteristic.uuid == macroUpdateUuid) {
-                    Log.d(TAG, "Macro content update successful for macro ${currentMacroUpdating}")
-                    // Update our cached data
-                    val macroId = currentMacroUpdating
-                    if (macroId != null && macroUpdateData.containsKey(macroId)) {
-                        val updatedMacroData = cachedMacroData.toMutableMap()
-                        updatedMacroData[macroId] = macroUpdateData[macroId]!!
-                        cachedMacroData = updatedMacroData
-                    }
-                    currentMacroUpdating = null
-                    startNextMacroUpdate()
-                }
-            } else {
-                // Handle different types of write failures
-                if (characteristic.uuid == layoutUpdateUuid) {
-                    _connectionState.value = BleConnectionState.Error("Layout update failed")
-                } else if (pendingOffsetWrite &&
-                         (characteristic.uuid == layoutOffsetUuid || characteristic.uuid == keycodesOffsetUuid || characteristic.uuid == macroOffsetUuid)) {
-                    pendingOffsetWrite = false
-                    currentReading = null
-                    startNextRead()
-                } else if (characteristic.uuid == macroIdUuid) {
-                    // Handle macro ID write failures
-                    Log.e(TAG, "Macro ID write failed")
-                    handler.removeCallbacksAndMessages(null) // Clear any pending timeouts
-                    pendingMacroUpdateCallback?.invoke(false)
-                    pendingMacroUpdateCallback = null
-                } else if (characteristic.uuid == macroUpdateUuid) {
-                    // Handle macro content write failures
-                    Log.e(TAG, "Macro content write failed for macro ${currentMacroUpdating}")
-                    currentMacroUpdating = null
-                    startNextMacroUpdate()
-                }
+
+                else -> Log.d(TAG, "Ignoring unexpected/stale characteristic write callback: $uuid")
             }
         }
 
@@ -905,11 +964,8 @@ class BleService(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                // If notification setup fails, move to next characteristic
-                currentReading = null
-                startNextRead()
-            }
+            // Sync and password paths do not issue descriptor writes; ignore any stale callback.
+            Log.d(TAG, "Ignoring descriptor write callback: ${descriptor.uuid}, status=$status")
         }
     }
 
@@ -918,17 +974,21 @@ class BleService(private val context: Context) {
         if (isBonding) {
             return
         }
+        if (!syncWatchdog.isActive) {
+            Log.d(TAG, "startNextRead ignored: no active sync attempt")
+            return
+        }
 
         if (!hasRequiredPermissions()) {
             Log.e(TAG, "startNextRead failed: Missing required permissions")
-            _connectionState.value = BleConnectionState.Error("Missing permissions for read")
+            failSync(GattSyncErrors.staleGatt("Missing Bluetooth permissions for read."))
             return
         }
 
         val gatt = bluetoothGatt
         if (gatt == null) {
             Log.e(TAG, "startNextRead failed: BluetoothGatt is null")
-            _connectionState.value = BleConnectionState.Error("Connection lost")
+            failSync(GattSyncErrors.staleGatt("Bluetooth connection was lost."))
             return
         }
 
@@ -938,76 +998,70 @@ class BleService(private val context: Context) {
         if (currentReading == null && characteristicReadQueue.isNotEmpty()) {
             val nextUuid = characteristicReadQueue.poll()
             currentReading = nextUuid
-            readRetryCount = 0
+            readRetryBudget.reset()
             currentOffset = 0
             readingByteBuffer.clear()
             Log.d(TAG, "Cleared readingByteBuffer in startNextRead for ${nextUuid}")
 
             val service = gatt.getService(serviceUuid)
-            if (service != null) {
-                val characteristic = service.getCharacteristic(nextUuid)
-                if (characteristic != null) {
-                    // Update state based on which characteristic we're reading
-                    if (nextUuid == layoutUuid) {
-                        _connectionState.value = BleConnectionState.ReadingLayoutData(deviceAddress, deviceName, 0)
-                    } else if (nextUuid == keycodesUuid) {
-                        _connectionState.value = BleConnectionState.ReadingKeycodeData(deviceAddress, deviceName, 0)
-                    } else if (nextUuid == macroCharUuid) {
-                        _connectionState.value = BleConnectionState.ReadingMacroData(deviceAddress, deviceName, 0)
-                    }
-
-                    readCharacteristicWithRetry(gatt, characteristic)
-                } else {
-                    Log.e(TAG, "Characteristic not found for UUID: $nextUuid")
-                    _connectionState.value = BleConnectionState.Error("Characteristic not found")
-                    currentReading = null
-                    startNextRead()
-                }
-            } else {
+            if (service == null) {
                 Log.e(TAG, "Service not found for UUID: $serviceUuid")
-                _connectionState.value = BleConnectionState.Error("Service not found")
-                currentReading = null
+                failSync(GattSyncErrors.missingService())
+                return
             }
+            val characteristic = service.getCharacteristic(nextUuid)
+            if (characteristic == null) {
+                Log.e(TAG, "Characteristic not found for UUID: $nextUuid")
+                failSync(GattSyncErrors.missingCharacteristic("${characteristicLabel(nextUuid)} ($nextUuid)"))
+                return
+            }
+
+            // Update state based on which characteristic we're reading
+            if (nextUuid == layoutUuid) {
+                _connectionState.value = BleConnectionState.ReadingLayoutData(deviceAddress, deviceName, 0)
+            } else if (nextUuid == keycodesUuid) {
+                _connectionState.value = BleConnectionState.ReadingKeycodeData(deviceAddress, deviceName, 0)
+            } else if (nextUuid == macroCharUuid) {
+                _connectionState.value = BleConnectionState.ReadingMacroData(deviceAddress, deviceName, 0)
+            }
+
+            readCharacteristicWithRetry(gatt, characteristic)
         } else if (characteristicReadQueue.isEmpty() && currentReading == null) {
-            // All characteristics have been processed
-            // Use our cached data to create the Connected state
-            if (cachedLayoutData == null && cachedKeycodesData == null) {
-                Log.e(TAG, "Failed to read any data from device")
-                _connectionState.value = BleConnectionState.Error("Failed to read data")
-            } else {
-                Log.d(TAG, "All characteristics read, moving to Connected state")
-                Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars, Macros: ${cachedMacroData.size}")
-                val deviceName = getCurrentDeviceName()
-                _connectionState.value = BleConnectionState.Connected(
-                    deviceAddress = deviceAddress,
-                    deviceName = deviceName,
-                    layoutData = cachedLayoutData,
-                    keycodesData = cachedKeycodesData,
-                    macroData = cachedMacroData
-                )
-            }
+            finishReadingAllCharacteristics(gatt)
+        }
+    }
+
+    private fun finishReadingAllCharacteristics(gatt: BluetoothGatt) {
+        if (cachedLayoutData == null && cachedKeycodesData == null) {
+            Log.e(TAG, "Failed to read any data from device")
+            failSync(GattSyncErrors.staleGatt("Failed to read required keyboard data."))
+            return
+        }
+        Log.d(TAG, "All characteristics read, moving to Connected state")
+        Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars, Macros: ${cachedMacroData.size}")
+        _connectionState.value = BleConnectionState.Connected(
+            deviceAddress = gatt.device.address,
+            deviceName = getCurrentDeviceName(),
+            layoutData = cachedLayoutData,
+            keycodesData = cachedKeycodesData,
+            macroData = cachedMacroData
+        )
+        if (macroUpdatesDeferred && macroUpdateData.isNotEmpty()) {
+            macroUpdatesDeferred = false
+            macroUpdateQueue.clear()
+            macroUpdateQueue.addAll(macroUpdateData.keys)
+            startNextMacroUpdate()
+        } else {
+            completeSyncSuccessIfIdle()
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun readCharacteristicWithRetry(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-        // Set read timeout
-        handler.postDelayed({
-            if (currentReading == characteristic.uuid) {
-                Log.w(TAG, "Read timeout for characteristic: ${characteristic.uuid}")
-                if (readRetryCount < MAX_READ_RETRIES) {
-                    Log.w(TAG, "Retrying read due to timeout. Attempt ${readRetryCount + 1}/${MAX_READ_RETRIES}")
-                    readRetryCount++
-                    readCharacteristicWithRetry(gatt, characteristic)
-                } else {
-                    Log.e(TAG, "Max read retries reached due to timeout for characteristic: ${characteristic.uuid}")
-                    currentReading = null
-                    startNextRead()
-                }
-            }
-        }, READ_TIMEOUT_MS)
-
-        // Handle different characteristic types
+        if (!syncWatchdog.isActive) {
+            Log.d(TAG, "Ignoring read attempt: no active sync attempt")
+            return
+        }
         val isLayoutChar = characteristic.uuid == layoutUuid
         val isKeycodesChar = characteristic.uuid == keycodesUuid
         val isMacroChar = characteristic.uuid == macroCharUuid
@@ -1029,28 +1083,22 @@ class BleService(private val context: Context) {
         }
 
         if (offsetUuid == null) {
-            // For layout/keycode/macro characteristics, skip to next characteristic instead of direct read fallback
             Log.w(TAG, "No offset UUID found for characteristic: ${characteristic.uuid}")
-            currentReading = null
-            startNextRead()
+            failSync(GattSyncErrors.missingCharacteristic("${characteristicLabel(characteristic.uuid)} offset"))
             return
         }
 
         val service = gatt.getService(serviceUuid)
         if (service == null) {
-            // For layout/keycode/macro characteristics, skip to next characteristic instead of direct read fallback
             Log.w(TAG, "Service not found for characteristic: ${characteristic.uuid}")
-            currentReading = null
-            startNextRead()
+            failSync(GattSyncErrors.missingService())
             return
         }
 
         val offsetChar = service.getCharacteristic(offsetUuid)
         if (offsetChar == null) {
-            // For layout/keycode/macro characteristics, skip to next characteristic instead of direct read fallback
             Log.w(TAG, "Offset characteristic not found for characteristic: ${characteristic.uuid}")
-            currentReading = null
-            startNextRead()
+            failSync(GattSyncErrors.missingCharacteristic("${characteristicLabel(offsetUuid)} ($offsetUuid)"))
             return
         }
 
@@ -1059,6 +1107,26 @@ class BleService(private val context: Context) {
         offsetBytes[0] = (currentOffset and 0xFF).toByte()
         offsetBytes[1] = ((currentOffset shr 8) and 0xFF).toByte()
 
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Writing offset for ${characteristicLabel(characteristic.uuid)}",
+            GattSyncTimeouts.OFFSET_WRITE_TIMEOUT_MS
+        ) { timedOutToken ->
+            if (activeOffsetWriteToken == timedOutToken) {
+                activeOffsetWriteToken = null
+            }
+            pendingOffsetWrite = false
+            if (currentReading == characteristic.uuid) {
+                Log.w(TAG, "Offset write timeout for characteristic: ${characteristic.uuid}")
+                retryOrFailRead(gatt, characteristic, "offset write timed out")
+            }
+        }
+        if (token == null) {
+            Log.d(TAG, "Ignoring offset write: sync attempt is no longer active")
+            return
+        }
+        activeOffsetWriteToken = token
         pendingOffsetWrite = true
 
         // Fix deprecated API usage for Android 13+ (API 33+)
@@ -1084,55 +1152,117 @@ class BleService(private val context: Context) {
         if (!writeSuccess) {
             Log.e(TAG, "Failed to write offset for characteristic: ${characteristic.uuid}")
             pendingOffsetWrite = false
-            // Skip to next characteristic instead of trying direct read fallback
-            currentReading = null
-            startNextRead()
+            if (activeOffsetWriteToken == token) {
+                activeOffsetWriteToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            retryOrFailRead(gatt, characteristic, "offset write could not be started")
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun tryDirectRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        if (!syncWatchdog.isActive || currentReading != characteristic.uuid) {
+            Log.d(TAG, "Ignoring direct read for stale characteristic: ${characteristic.uuid}")
+            return
+        }
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Reading ${characteristicLabel(characteristic.uuid)}",
+            GattSyncTimeouts.CHARACTERISTIC_READ_TIMEOUT_MS
+        ) { timedOutToken ->
+            if (activeReadToken == timedOutToken) {
+                activeReadToken = null
+            }
+            if (currentReading == characteristic.uuid) {
+                Log.w(TAG, "Read timeout for characteristic: ${characteristic.uuid}")
+                retryOrFailRead(gatt, characteristic, "read timed out")
+            }
+        }
+        if (token == null) {
+            Log.d(TAG, "Ignoring direct read: sync attempt is no longer active")
+            return
+        }
+        activeReadToken = token
         Log.d(TAG, "Attempting direct read of characteristic: ${characteristic.uuid}")
         val result = gatt.readCharacteristic(characteristic)
 
         if (!result) {
             Log.w(TAG, "Direct read failed for characteristic: ${characteristic.uuid}")
+            if (activeReadToken == token) {
+                activeReadToken = null
+                syncWatchdog.completeOperation(token)
+            }
             val bondState = gatt.device.bondState
             Log.d(TAG, "Device bond state during failed read: $bondState")
 
             if (bondState != BluetoothDevice.BOND_BONDED) {
-                // If not bonded, report error instead of attempting to bond during read
                 Log.e(TAG, "Device not bonded. Cannot read characteristic ${characteristic.uuid}")
-                // Skip to next read since we won't try to bond during reads
-                currentReading = null
-                startNextRead()
-                return
-            }
-
-            if (readRetryCount < MAX_READ_RETRIES) {
-                Log.w(TAG, "Retrying direct read. Attempt ${readRetryCount + 1}/${MAX_READ_RETRIES}")
-                // Add a delay and retry
-                handler.postDelayed({
-                    readRetryCount++
-                    readCharacteristicWithRetry(gatt, characteristic)
-                }, 1000) // Wait 1 second before retry
+                failSync(
+                    GattSyncErrors.pairingRequired(
+                        "Direct read of ${characteristicLabel(characteristic.uuid)}",
+                        BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION
+                    )
+                )
             } else {
-                Log.e(TAG, "Max retries reached for direct read of characteristic: ${characteristic.uuid}")
-                // Max retries reached, skip this characteristic
-                handler.removeCallbacksAndMessages(null) // Cancel timeout
-                currentReading = null
-                startNextRead()
+                retryOrFailRead(gatt, characteristic, "readCharacteristic returned false")
             }
         } else {
             Log.d(TAG, "Direct read initiated successfully for characteristic: ${characteristic.uuid}")
         }
     }
 
-    private fun finalizeCharacteristicRead(characteristic: BluetoothGattCharacteristic) {
-        handler.removeCallbacksAndMessages(null) // Remove any pending timeouts
+    private fun retryOrFailRead(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        reason: String
+    ) {
+        if (!syncWatchdog.isActive || currentReading != characteristic.uuid) {
+            Log.d(TAG, "Ignoring read retry for stale characteristic: ${characteristic.uuid}")
+            return
+        }
+        if (readRetryBudget.consumeRetry()) {
+            val attempt = readRetryBudget.used
+            Log.w(
+                TAG,
+                "Retrying ${characteristicLabel(characteristic.uuid)} read ($reason). " +
+                    "Attempt $attempt/${GattSyncTimeouts.MAX_READ_RETRIES}"
+            )
+            val generation = syncWatchdog.currentGeneration()
+            val scheduled = syncWatchdog.scheduleAttemptDelay(
+                generation,
+                GattSyncTimeouts.READ_RETRY_DELAY_MS
+            ) {
+                if (syncWatchdog.isAttemptActive(generation) &&
+                    currentReading == characteristic.uuid &&
+                    !pendingOffsetWrite
+                ) {
+                    val currentGatt = bluetoothGatt
+                    if (currentGatt == null) {
+                        failSync(GattSyncErrors.staleGatt("Bluetooth connection was lost."))
+                    } else {
+                        readCharacteristicWithRetry(currentGatt, characteristic)
+                    }
+                }
+            }
+            if (!scheduled) {
+                Log.d(TAG, "Retry not scheduled: sync attempt is no longer active")
+            }
+        } else {
+            val operation = "Reading ${characteristicLabel(characteristic.uuid)}"
+            val message = GattSyncErrors.retriesExhausted(
+                operation,
+                GattSyncTimeouts.MAX_READ_RETRIES,
+                reason
+            )
+            Log.e(TAG, message)
+            failSync(message)
+        }
+    }
 
+    private fun finalizeCharacteristicRead(characteristic: BluetoothGattCharacteristic, data: ByteArray) {
         val uuid = characteristic.uuid
-        val valueSize = characteristic.value?.size ?: 0
         val deviceAddress = getCurrentDeviceAddress() ?: return
 
         // Safety limit - stop reading if we've accumulated more than 4KB of data
@@ -1140,10 +1270,8 @@ class BleService(private val context: Context) {
 
         // Check if we need to continue reading chunks
         val gatt = bluetoothGatt
-        if (gatt != null && characteristic.value != null && characteristic.value.isNotEmpty()) {
-            // Store the previous offset for logging
-            val previousOffset = currentOffset
-            currentOffset += valueSize
+        if (gatt != null && data.isNotEmpty()) {
+            currentOffset += data.size
 
             // Update reading state
             if (uuid == layoutUuid) {
@@ -1155,22 +1283,22 @@ class BleService(private val context: Context) {
             }
 
             // Log chunk read progress
-            Log.d(TAG, "Read chunk complete for ${uuid}, buffer size: ${readingByteBuffer.size} bytes, valueSize: ${valueSize}")
+            Log.d(TAG, "Read chunk complete for ${uuid}, buffer size: ${readingByteBuffer.size} bytes, valueSize: ${data.size}")
 
             // Check if we've hit the safety limit
             if (readingByteBuffer.size >= MAX_ACCUMULATED_SIZE) {
                 Log.d(TAG, "Hit safety limit (${MAX_ACCUMULATED_SIZE} bytes), finishing read")
                 // Continue with finalizing
             } else {
-                // Continue reading next chunk
-                Log.d(TAG, "Reading next chunk for ${uuid}")
+                // Continue reading next chunk with a fresh per-operation watchdog
+                Log.d(TAG, "Reading next chunk for ${uuid} at offset ${currentOffset}")
                 readCharacteristicWithRetry(gatt, characteristic)
                 return
             }
         }
 
         // Convert accumulated bytes to string
-        val data = try {
+        val dataString = try {
             val byteArray = readingByteBuffer.toByteArray()
             val result = String(byteArray)
             Log.d(TAG, "Converted ${byteArray.size} bytes to string, length: ${result.length} characters")
@@ -1182,40 +1310,32 @@ class BleService(private val context: Context) {
 
         // Store the data in our cache variables based on characteristic UUID
         if (uuid == layoutUuid) {
-            cachedLayoutData = data
-            Log.d(TAG, "Updated cachedLayoutData: ${data.length} characters" +
-                 (if (data.length > 20) ", starts with: ${data.substring(0, 20)}..." else ""))
+            cachedLayoutData = dataString
+            Log.d(TAG, "Updated cachedLayoutData: ${dataString.length} characters" +
+                 (if (dataString.length > 20) ", starts with: ${dataString.substring(0, 20)}..." else ""))
         } else if (uuid == keycodesUuid) {
-            cachedKeycodesData = data
-            Log.d(TAG, "Updated cachedKeycodesData: ${data.length} characters" +
-                 (if (data.length > 20) ", starts with: ${data.substring(0, 20)}..." else ""))
+            cachedKeycodesData = dataString
+            Log.d(TAG, "Updated cachedKeycodesData: ${dataString.length} characters" +
+                 (if (dataString.length > 20) ", starts with: ${dataString.substring(0, 20)}..." else ""))
         } else if (uuid == macroCharUuid) {
             // Parse all macros from the JSON response
-            parseAllMacrosFromJson(data)
+            parseAllMacrosFromJson(dataString)
         }
 
-        // Check if we have complete data
-        if (characteristicReadQueue.isEmpty()) {
-            Log.d(TAG, "All characteristics read, moving to Connected state")
-            Log.d(TAG, "Layout data: ${cachedLayoutData?.length ?: 0} chars, Keycodes data: ${cachedKeycodesData?.length ?: 0} chars")
-            _connectionState.value = BleConnectionState.Connected(
-                deviceAddress = deviceAddress,
-                deviceName = getCurrentDeviceName(),
-                layoutData = cachedLayoutData,
-                keycodesData = cachedKeycodesData,
-                macroData = cachedMacroData
-            )
-        }
-
-        // Reset reading state
+        // Reset reading state before moving on
         pendingOffsetWrite = false
         currentReading = null
         currentOffset = 0
         Log.d(TAG, "Finalizing read for ${uuid}, clearing buffer of ${readingByteBuffer.size} bytes")
         readingByteBuffer.clear()
 
-        // Continue with next characteristic in queue
-        startNextRead()
+        // Check if we have complete data
+        if (characteristicReadQueue.isEmpty()) {
+            finishReadingAllCharacteristics(gatt ?: return)
+        } else {
+            // Continue with next characteristic in queue
+            startNextRead()
+        }
     }
 
     // Handling for Bluetooth bonding receivers
@@ -1232,26 +1352,31 @@ class BleService(private val context: Context) {
         if (state == BluetoothDevice.BOND_BONDED) {
             Log.d(TAG, "Device bonded successfully")
             isBonding = false
+            bondTimeoutSlot.cancel()
 
-            // Get connection state to determine if this is a new connection or a read retry
             val connectionState = _connectionState.value
             val currentDeviceAddress = getCurrentDeviceAddress()
-            // Get current device name from state
             val currentDeviceName = getCurrentDeviceName()
+            val pendingGatt = pendingBondGatt
+            pendingBondGatt = null
 
-            // Check if we're in the connection process or in the middle of a read operation
-            if (connectionState is BleConnectionState.Connecting &&
+            if (pendingGatt != null) {
+                // GATT connected while bonding; continue with MTU negotiation now that the bond exists
+                Log.d(TAG, "Bond completed after GATT connect, proceeding with MTU request")
+                requestMtuAndAwait(pendingGatt)
+            } else if (connectionState is BleConnectionState.Connecting &&
                 currentDeviceAddress == deviceAddress &&
                 bluetoothGatt == null) {
                 // This bond completion is for a new connection attempt, proceed with connection
                 Log.d(TAG, "Bond completed during connection process, proceeding with GATT connection")
-                handler.postDelayed({
-                    // Proceed with connection now that we're bonded
-                    initiateAppLevelConnection(device, deviceAddress, currentDeviceName)
-                }, 1000) // Small delay to ensure the bond has fully settled
+                connectDelaySlot.schedule(1000) {
+                    if (_connectionState.value is BleConnectionState.Connecting && bluetoothGatt == null) {
+                        initiateAppLevelConnection(device, deviceAddress, currentDeviceName)
+                    }
+                }
             } else {
                 // Continue with normal flow if needed
-                if (currentReading != null) {
+                if (currentReading != null && syncWatchdog.isActive) {
                     startNextRead()
                 }
             }
@@ -1259,10 +1384,12 @@ class BleService(private val context: Context) {
             // Bonding is in progress
             Log.d(TAG, "Bonding in progress for device: $deviceAddress")
             isBonding = true
+            scheduleBondTimeout("Pairing in progress timed out. Please try again.")
         } else if (state == BluetoothDevice.BOND_NONE) {
             Log.e(TAG, "Bonding failed for connected device")
-            // If this is our current connection, notify error
-            _connectionState.value = BleConnectionState.Error("Pairing failed. Please try again.")
+            bondTimeoutSlot.cancel()
+            pendingBondGatt = null
+            failSync(GattSyncErrors.staleGatt("Pairing failed. Please try again."))
 
             // Reset flags
             isBonding = false
@@ -1279,38 +1406,44 @@ class BleService(private val context: Context) {
         val deviceAddress = getCurrentDeviceAddress()
         if (deviceAddress == null) {
             Log.e(TAG, "sendLayoutUpdate failed: Not connected")
-            _connectionState.value = BleConnectionState.Error("Not connected")
+            failSync(GattSyncErrors.staleGatt("Device is not connected."))
             return
         }
-
-        Log.d(TAG, "Setting layoutUpdateData and preparing chunks...")
-        layoutUpdateData = layoutJson
 
         // Check if we're connected
         val gatt = bluetoothGatt
         if (gatt == null) {
             Log.e(TAG, "sendLayoutUpdate failed: GATT is null")
-            _connectionState.value = BleConnectionState.Error("Not connected")
+            failSync(GattSyncErrors.staleGatt("Device is not connected."))
             return
         }
 
         val service = gatt.getService(serviceUuid)
         if (service == null) {
             Log.e(TAG, "sendLayoutUpdate failed: Service not found")
-            _connectionState.value = BleConnectionState.Error("Service not found")
+            failSync(GattSyncErrors.missingService())
             return
         }
 
         val layoutUpdateChar = service.getCharacteristic(layoutUpdateUuid)
         if (layoutUpdateChar == null) {
             Log.e(TAG, "sendLayoutUpdate failed: Update characteristic not found")
-            _connectionState.value = BleConnectionState.Error("Update characteristic not found")
+            failSync(GattSyncErrors.missingCharacteristic("layout update (0xDFF1) ($layoutUpdateUuid)"))
             return
         }
+
+        beginSyncAttempt()
+        Log.d(TAG, "Setting layoutUpdateData and preparing chunks...")
+        layoutUpdateData = layoutJson
 
         Log.d(TAG, "All checks passed, preparing update chunks...")
         // Prepare the layout data in chunks for sending
         prepareUpdateChunks(layoutJson)
+        if (updateChunks.isEmpty()) {
+            Log.e(TAG, "sendLayoutUpdate failed: No update data")
+            failSync(GattSyncErrors.operationFailed("Preparing layout update", "no update data"))
+            return
+        }
 
         Log.d(TAG, "Starting to send ${updateChunks.size} chunks...")
         // Send the first chunk
@@ -1352,7 +1485,7 @@ class BleService(private val context: Context) {
 
         if (updateChunks.isEmpty()) {
             Log.e(TAG, "sendLayoutUpdateChunks failed: No update data")
-            _connectionState.value = BleConnectionState.Error("No update data")
+            failSync(GattSyncErrors.operationFailed("Preparing layout update", "no update data"))
             return
         }
 
@@ -1373,22 +1506,40 @@ class BleService(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     private fun sendNextUpdateChunk(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        if (!syncWatchdog.isActive) {
+            Log.d(TAG, "Ignoring layout update chunk send: no active sync attempt")
+            return
+        }
         val deviceAddress = gatt.device.address
 
         if (currentUpdateChunkIndex >= updateChunks.size) {
             Log.w(TAG, "sendNextUpdateChunk called but currentUpdateChunkIndex >= updateChunks.size")
+            failSync(GattSyncErrors.operationFailed("Layout update", "chunk index out of range"))
             return
         }
 
-        val chunk = updateChunks[currentUpdateChunkIndex]
-        Log.d(TAG, "Sending chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size} (${chunk.size} bytes)")
+        val chunkIndex = currentUpdateChunkIndex
+        val chunk = updateChunks[chunkIndex]
+        Log.d(TAG, "Sending chunk ${chunkIndex + 1}/${updateChunks.size} (${chunk.size} bytes)")
 
         // Update state with current chunk information
         _connectionState.value = BleConnectionState.UpdatingLayout(
             deviceAddress = deviceAddress,
-            currentChunk = currentUpdateChunkIndex + 1,
+            currentChunk = chunkIndex + 1,
             totalChunks = updateChunks.size
         )
+
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Writing layout update chunk ${chunkIndex + 1}/${updateChunks.size}",
+            GattSyncTimeouts.CHARACTERISTIC_WRITE_TIMEOUT_MS
+        )
+        if (token == null) {
+            Log.d(TAG, "Ignoring layout chunk write: sync attempt is no longer active")
+            return
+        }
+        activeLayoutWriteToken = token
 
         // Fix deprecated API usage for Android 13+ (API 33+)
         var writeSuccess = false
@@ -1413,10 +1564,19 @@ class BleService(private val context: Context) {
         }
 
         if (!writeSuccess) {
-            Log.e(TAG, "Failed to write chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
-            _connectionState.value = BleConnectionState.Error("Failed to send layout update")
+            Log.e(TAG, "Failed to write chunk ${chunkIndex + 1}/${updateChunks.size}")
+            if (activeLayoutWriteToken == token) {
+                activeLayoutWriteToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            failSync(
+                GattSyncErrors.operationFailed(
+                    "Sending layout update chunk ${chunkIndex + 1}/${updateChunks.size}",
+                    "writeCharacteristic could not start"
+                )
+            )
         } else {
-            Log.d(TAG, "Successfully initiated write for chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
+            Log.d(TAG, "Successfully initiated write for chunk ${chunkIndex + 1}/${updateChunks.size}")
         }
     }
 
@@ -1426,12 +1586,15 @@ class BleService(private val context: Context) {
     fun refreshKeyboardData() {
         Log.d(TAG, "Refreshing keyboard data")
         cancelPendingPasswordOperation("Keyboard sync started")
-        // Clear any existing state
+        beginSyncAttempt()
+        // Clear any existing read state
         currentReading = null
-        readRetryCount = 0
+        readRetryBudget.reset()
         pendingOffsetWrite = false
         currentOffset = 0
         readingByteBuffer.clear()
+        activeReadToken = null
+        activeOffsetWriteToken = null
         cachedLayoutData = null
         cachedKeycodesData = null
         cachedMacroData = emptyMap()
@@ -1440,7 +1603,7 @@ class BleService(private val context: Context) {
         characteristicReadQueue.clear()
         characteristicReadQueue.add(layoutUuid)
         characteristicReadQueue.add(keycodesUuid)
-        
+
         // Add macro characteristic to read queue (no need for individual macro IDs)
         characteristicReadQueue.add(macroCharUuid)
 
@@ -1460,7 +1623,7 @@ class BleService(private val context: Context) {
         val deviceAddress = getCurrentDeviceAddress()
         if (deviceAddress == null) {
             Log.e(TAG, "sendMacroUpdates failed: Not connected")
-            _connectionState.value = BleConnectionState.Error("Not connected")
+            failSync(GattSyncErrors.staleGatt("Device is not connected."))
             return
         }
 
@@ -1469,10 +1632,18 @@ class BleService(private val context: Context) {
             return
         }
 
+        ensureSyncAttempt()
         macroUpdateData = macroUpdates
         macroUpdateQueue.clear()
         macroUpdateQueue.addAll(macroUpdates.keys)
 
+        if (layoutUpdateData != null || updateChunks.isNotEmpty() || activeLayoutWriteToken != null) {
+            Log.d(TAG, "Layout update in progress; deferring macro updates until it completes")
+            macroUpdatesDeferred = true
+            return
+        }
+
+        macroUpdatesDeferred = false
         Log.d(TAG, "Starting macro updates for ${macroUpdateQueue.size} macros")
         startNextMacroUpdate()
     }
@@ -1482,10 +1653,14 @@ class BleService(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     private fun startNextMacroUpdate() {
+        if (!syncWatchdog.isActive) {
+            Log.d(TAG, "startNextMacroUpdate ignored: no active sync attempt")
+            return
+        }
         val gatt = bluetoothGatt
         if (gatt == null) {
             Log.e(TAG, "startNextMacroUpdate failed: BluetoothGatt is null")
-            _connectionState.value = BleConnectionState.Error("Connection lost")
+            failSync(GattSyncErrors.staleGatt("Bluetooth connection was lost."))
             return
         }
 
@@ -1494,6 +1669,7 @@ class BleService(private val context: Context) {
             // Clear update data
             macroUpdateData = emptyMap()
             currentMacroUpdating = null
+            completeSyncSuccessIfIdle()
             return
         }
 
@@ -1503,49 +1679,43 @@ class BleService(private val context: Context) {
 
         Log.d(TAG, "Updating macro $macroId with content: ${macroContent.take(50)}${if (macroContent.length > 50) "..." else ""}")
 
-        // First write the macro ID
-        writeMacroIdForUpdate(gatt, macroId) { success ->
-            if (success) {
-                // Then write the macro content
-                writeMacroContent(gatt, macroContent)
-            } else {
-                Log.e(TAG, "Failed to write macro ID $macroId for update, skipping")
-                currentMacroUpdating = null
-                startNextMacroUpdate()
-            }
-        }
+        // First write the macro ID, then its content once the ID write callback arrives
+        writeMacroIdForUpdate(gatt, macroId)
     }
 
     /**
      * Write macro ID for update operation
      */
     @SuppressLint("MissingPermission")
-    private fun writeMacroIdForUpdate(gatt: BluetoothGatt, macroId: Int, callback: (Boolean) -> Unit) {
+    private fun writeMacroIdForUpdate(gatt: BluetoothGatt, macroId: Int) {
         val service = gatt.getService(serviceUuid)
         if (service == null) {
-            callback(false)
+            Log.e(TAG, "Service not found for macro ID write")
+            failSync(GattSyncErrors.missingService())
             return
         }
 
         val macroIdChar = service.getCharacteristic(macroIdUuid)
         if (macroIdChar == null) {
-            callback(false)
+            Log.e(TAG, "Macro ID characteristic not found")
+            failSync(GattSyncErrors.missingCharacteristic("macro ID (0xE001) ($macroIdUuid)"))
             return
         }
 
         val macroIdString = "MACRO$macroId"
         val macroIdBytes = macroIdString.toByteArray()
 
-        pendingMacroUpdateCallback = callback
-
-        // Add timeout for macro ID write
-        handler.postDelayed({
-            if (pendingMacroUpdateCallback != null) {
-                Log.w(TAG, "Macro update ID write timeout for macro $macroId")
-                pendingMacroUpdateCallback = null
-                callback(false)
-            }
-        }, READ_TIMEOUT_MS)
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Writing macro ID $macroId",
+            GattSyncTimeouts.CHARACTERISTIC_WRITE_TIMEOUT_MS
+        )
+        if (token == null) {
+            Log.d(TAG, "Ignoring macro ID write: sync attempt is no longer active")
+            return
+        }
+        activeMacroIdWriteToken = token
 
         var writeSuccess = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1563,8 +1733,17 @@ class BleService(private val context: Context) {
         }
 
         if (!writeSuccess) {
-            pendingMacroUpdateCallback = null
-            callback(false)
+            Log.e(TAG, "Failed to start macro ID write for macro $macroId")
+            if (activeMacroIdWriteToken == token) {
+                activeMacroIdWriteToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            failSync(
+                GattSyncErrors.operationFailed(
+                    "Writing macro ID $macroId",
+                    "writeCharacteristic could not start"
+                )
+            )
         }
     }
 
@@ -1576,16 +1755,14 @@ class BleService(private val context: Context) {
         val service = gatt.getService(serviceUuid)
         if (service == null) {
             Log.e(TAG, "Service not found for macro content write")
-            currentMacroUpdating = null
-            startNextMacroUpdate()
+            failSync(GattSyncErrors.missingService())
             return
         }
 
         val macroUpdateChar = service.getCharacteristic(macroUpdateUuid)
         if (macroUpdateChar == null) {
             Log.e(TAG, "Macro update characteristic not found")
-            currentMacroUpdating = null
-            startNextMacroUpdate()
+            failSync(GattSyncErrors.missingCharacteristic("macro update (0xE004) ($macroUpdateUuid)"))
             return
         }
 
@@ -1605,7 +1782,18 @@ class BleService(private val context: Context) {
         }
 
         val contentBytes = jsonContent.toByteArray()
-        
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Writing macro $macroId content",
+            GattSyncTimeouts.CHARACTERISTIC_WRITE_TIMEOUT_MS
+        )
+        if (token == null) {
+            Log.d(TAG, "Ignoring macro content write: sync attempt is no longer active")
+            return
+        }
+        activeMacroWriteToken = token
+
         var writeSuccess = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val writeResult = gatt.writeCharacteristic(
@@ -1622,9 +1810,17 @@ class BleService(private val context: Context) {
         }
 
         if (!writeSuccess) {
-            Log.e(TAG, "Failed to write macro content for macro ${currentMacroUpdating}")
-            currentMacroUpdating = null
-            startNextMacroUpdate()
+            Log.e(TAG, "Failed to start macro content write for macro $macroId")
+            if (activeMacroWriteToken == token) {
+                activeMacroWriteToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            failSync(
+                GattSyncErrors.operationFailed(
+                    "Writing macro $macroId content",
+                    "writeCharacteristic could not start"
+                )
+            )
         }
     }
 
@@ -1645,6 +1841,7 @@ class BleService(private val context: Context) {
             keycodesData = cachedKeycodesData,
             macroData = cachedMacroData
         )
+        completeSyncSuccessIfIdle()
     }
 
     /**
@@ -1676,9 +1873,6 @@ class BleService(private val context: Context) {
             cachedMacroData = emptyMacroMap
         }
     }
-
-    // Add callback storage for macro update operations
-    private var pendingMacroUpdateCallback: ((Boolean) -> Unit)? = null
 
     // ===== PASSWORD VAULT BACKUP =====
 
@@ -2005,16 +2199,379 @@ class BleService(private val context: Context) {
         return PasswordBackupCharacteristics(select, data)
     }
 
+    // ===== BOUNDED GATT SYNC/OPERATION HELPERS =====
+
+    private fun beginSyncAttempt(): Long {
+        activeConnectionToken = null
+        activeMtuToken = null
+        activeDiscoveryToken = null
+        activeOffsetWriteToken = null
+        activeReadToken = null
+        activeLayoutWriteToken = null
+        activeMacroIdWriteToken = null
+        activeMacroWriteToken = null
+        macroUpdatesDeferred = false
+        val generation = syncWatchdog.beginAttempt()
+        Log.d(
+            TAG,
+            "Started bounded GATT sync attempt generation=$generation " +
+                "(overall timeout ${GattSyncTimeouts.OVERALL_SYNC_TIMEOUT_MS} ms)"
+        )
+        return generation
+    }
+
+    private fun ensureSyncAttempt(): Long {
+        if (syncWatchdog.isActive) return syncWatchdog.currentGeneration()
+        return beginSyncAttempt()
+    }
+
+    private fun completeSyncSuccess() {
+        val generation = syncWatchdog.currentGeneration()
+        if (syncWatchdog.completeSuccess(generation)) {
+            Log.d(TAG, "GATT sync attempt generation=$generation completed successfully")
+        }
+    }
+
+    private fun completeSyncSuccessIfIdle() {
+        if (layoutUpdateData != null || updateChunks.isNotEmpty() || activeLayoutWriteToken != null ||
+            currentReading != null || characteristicReadQueue.isNotEmpty() || pendingOffsetWrite ||
+            activeReadToken != null || activeOffsetWriteToken != null ||
+            activeMacroIdWriteToken != null || activeMacroWriteToken != null ||
+            macroUpdateData.isNotEmpty() || macroUpdateQueue.isNotEmpty() || currentMacroUpdating != null ||
+            macroUpdatesDeferred
+        ) {
+            return
+        }
+        completeSyncSuccess()
+    }
+
+    private fun isCurrentGatt(gatt: BluetoothGatt): Boolean = bluetoothGatt === gatt
+
+    private fun characteristicLabel(uuid: UUID): String {
+        return when (uuid) {
+            layoutUuid -> "layout (0xDEF1)"
+            layoutOffsetUuid -> "layout offset (0xDEF2)"
+            keycodesUuid -> "keycodes (0xDEF3)"
+            keycodesOffsetUuid -> "keycodes offset (0xDEF4)"
+            layoutUpdateUuid -> "layout update (0xDFF1)"
+            macroIdUuid -> "macro ID (0xE001)"
+            macroCharUuid -> "macro content (0xE002)"
+            macroOffsetUuid -> "macro offset (0xE003)"
+            macroUpdateUuid -> "macro update (0xE004)"
+            else -> uuid.toString()
+        }
+    }
+
+    private fun scheduleBondTimeout(message: String) {
+        if (bondTimeoutSlot.isScheduled) return
+        bondTimeoutSlot.schedule(GattSyncTimeouts.BOND_TIMEOUT_MS) {
+            if (isBonding) {
+                Log.w(TAG, "Bonding timeout after ${GattSyncTimeouts.BOND_TIMEOUT_MS}ms")
+                isBonding = false
+                pendingBondGatt = null
+                failSync(GattSyncErrors.staleGatt(message))
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestMtuAndAwait(gatt: BluetoothGatt) {
+        if (!isCurrentGatt(gatt)) return
+        if (!syncWatchdog.isActive) {
+            Log.d(TAG, "Ignoring MTU request: no active sync attempt")
+            return
+        }
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Bluetooth MTU negotiation",
+            GattSyncTimeouts.MTU_TIMEOUT_MS
+        )
+        if (token == null) {
+            Log.d(TAG, "Failed to arm MTU timeout: no active sync attempt")
+            return
+        }
+        activeMtuToken = token
+        val started = gatt.requestMtu(MAX_MTU_SIZE)
+        if (!started) {
+            Log.e(TAG, "requestMtu returned false for MTU $MAX_MTU_SIZE")
+            if (activeMtuToken == token) {
+                activeMtuToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            failSync(GattSyncErrors.operationFailed("Bluetooth MTU negotiation", "requestMtu returned false"))
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startServiceDiscovery(gatt: BluetoothGatt) {
+        if (!isCurrentGatt(gatt)) return
+        if (!syncWatchdog.isActive) {
+            Log.d(TAG, "Ignoring service discovery: no active sync attempt")
+            return
+        }
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "GATT service discovery",
+            GattSyncTimeouts.DISCOVERY_TIMEOUT_MS
+        )
+        if (token == null) {
+            Log.d(TAG, "Failed to arm service discovery timeout")
+            return
+        }
+        activeDiscoveryToken = token
+        val started = gatt.discoverServices()
+        if (!started) {
+            Log.e(TAG, "discoverServices returned false")
+            if (activeDiscoveryToken == token) {
+                activeDiscoveryToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            failSync(GattSyncErrors.operationFailed("GATT service discovery", "discoverServices returned false"))
+        }
+    }
+
+    private fun startCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        if (!syncWatchdog.isActive || currentReading != characteristic.uuid) {
+            Log.d(TAG, "Ignoring read start for stale characteristic: ${characteristic.uuid}")
+            return
+        }
+        val generation = syncWatchdog.currentGeneration()
+        val token = syncWatchdog.startOperation(
+            generation,
+            "Reading ${characteristicLabel(characteristic.uuid)}",
+            GattSyncTimeouts.CHARACTERISTIC_READ_TIMEOUT_MS
+        ) { timedOutToken ->
+            if (activeReadToken == timedOutToken) activeReadToken = null
+            if (currentReading == characteristic.uuid) {
+                Log.w(TAG, "Read timeout for characteristic: ${characteristic.uuid}")
+                retryOrFailRead(gatt, characteristic, "read timed out")
+            }
+        }
+        if (token == null) return
+        activeReadToken = token
+        val readStarted = gatt.readCharacteristic(characteristic)
+        if (!readStarted) {
+            Log.w(TAG, "readCharacteristic returned false for ${characteristic.uuid}")
+            if (activeReadToken == token) {
+                activeReadToken = null
+                syncWatchdog.completeOperation(token)
+            }
+            retryOrFailRead(gatt, characteristic, "readCharacteristic returned false")
+        }
+    }
+
+    private fun handleOffsetWriteResult(gatt: BluetoothGatt, offsetUuid: UUID, status: Int) {
+        pendingOffsetWrite = false
+        val dataCharUuid = when (offsetUuid) {
+            layoutOffsetUuid -> layoutUuid
+            keycodesOffsetUuid -> keycodesUuid
+            macroOffsetUuid -> macroCharUuid
+            else -> null
+        }
+        if (dataCharUuid == null) {
+            failSync(GattSyncErrors.missingCharacteristic("${characteristicLabel(offsetUuid)} data characteristic"))
+            return
+        }
+        val service = gatt.getService(serviceUuid)
+        if (service == null) {
+            failSync(GattSyncErrors.missingService())
+            return
+        }
+        val dataChar = service.getCharacteristic(dataCharUuid)
+        if (dataChar == null) {
+            failSync(GattSyncErrors.missingCharacteristic("${characteristicLabel(dataCharUuid)} ($dataCharUuid)"))
+            return
+        }
+        if (currentReading != dataCharUuid) {
+            Log.d(TAG, "Ignoring offset write callback for non-current read: $offsetUuid")
+            return
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            Log.e(TAG, "Offset write failed for ${characteristicLabel(dataCharUuid)}: status=$status")
+            retryOrFailRead(gatt, dataChar, "offset write failed (status=$status)")
+            return
+        }
+        startCharacteristicRead(gatt, dataChar)
+    }
+
+    private fun handleLayoutUpdateWriteResult(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        status: Int
+    ) {
+        val deviceAddress = gatt.device.address
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            Log.e(TAG, "Layout update chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size} write failed: status=$status")
+            failSync(GattSyncErrors.operationFailed("Writing layout update chunk", "status=$status"))
+            return
+        }
+        Log.d(TAG, "Layout update chunk ${currentUpdateChunkIndex + 1}/${updateChunks.size} write successful")
+        if (currentUpdateChunkIndex < updateChunks.size - 1) {
+            currentUpdateChunkIndex++
+            Log.d(TAG, "Moving to next chunk: ${currentUpdateChunkIndex + 1}/${updateChunks.size}")
+            _connectionState.value = BleConnectionState.UpdatingLayout(
+                deviceAddress = deviceAddress,
+                deviceName = getCurrentDeviceName(),
+                currentChunk = currentUpdateChunkIndex + 1,
+                totalChunks = updateChunks.size
+            )
+            sendNextUpdateChunk(gatt, characteristic)
+        } else {
+            Log.d(TAG, "All layout update chunks sent successfully!")
+            layoutUpdateData = null
+            updateChunks.clear()
+            currentUpdateChunkIndex = 0
+            val generation = syncWatchdog.currentGeneration()
+            Log.d(
+                TAG,
+                "Layout update complete, waiting ${GattSyncTimeouts.LAYOUT_REFRESH_DELAY_MS}ms before refreshing layout data..."
+            )
+            val scheduled = syncWatchdog.scheduleAttemptDelay(
+                generation,
+                GattSyncTimeouts.LAYOUT_REFRESH_DELAY_MS
+            ) {
+                if (!syncWatchdog.isAttemptActive(generation)) return@scheduleAttemptDelay
+                Log.d(TAG, "Starting layout data refresh after delay...")
+                characteristicReadQueue.clear()
+                characteristicReadQueue.add(layoutUuid)
+                currentReading = null
+                pendingOffsetWrite = false
+                readRetryBudget.reset()
+                startNextRead()
+            }
+            if (!scheduled) {
+                Log.d(TAG, "Layout refresh delay not scheduled: sync attempt is no longer active")
+            }
+        }
+    }
+
+    private fun handleMacroIdWriteResult(gatt: BluetoothGatt, status: Int) {
+        val macroId = currentMacroUpdating
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            Log.e(TAG, "Macro ID write failed for macro $macroId: status=$status")
+            failSync(GattSyncErrors.operationFailed("Writing macro ID $macroId", "status=$status"))
+            return
+        }
+        Log.d(TAG, "Macro ID write successful for macro $macroId")
+        if (macroId == null) {
+            failSync(GattSyncErrors.operationFailed("Writing macro update", "missing macro ID"))
+            return
+        }
+        writeMacroContent(gatt, macroUpdateData[macroId] ?: "")
+    }
+
+    private fun handleMacroContentWriteResult(gatt: BluetoothGatt, status: Int) {
+        val macroId = currentMacroUpdating
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            Log.e(TAG, "Macro content write failed for macro $macroId: status=$status")
+            failSync(GattSyncErrors.operationFailed("Writing macro $macroId content", "status=$status"))
+            return
+        }
+        Log.d(TAG, "Macro content update successful for macro $macroId")
+        if (macroId != null && macroUpdateData.containsKey(macroId)) {
+            val updatedMacroData = cachedMacroData.toMutableMap()
+            updatedMacroData[macroId] = macroUpdateData[macroId]!!
+            cachedMacroData = updatedMacroData
+        }
+        currentMacroUpdating = null
+        startNextMacroUpdate()
+    }
+
+    private fun failSync(message: String) {
+        val fullMessage = if (message.contains(GattSyncErrors.STALE_GATT_HINT)) {
+            message
+        } else {
+            GattSyncErrors.staleGatt(message)
+        }
+        Log.e(TAG, "GATT sync failure: $fullMessage")
+        if (syncWatchdog.failCurrent(fullMessage)) {
+            return
+        }
+        val currentState = _connectionState.value
+        if (currentState is BleConnectionState.Error) {
+            Log.d(TAG, "Ignoring duplicate sync failure while already in Error")
+            return
+        }
+        onSyncAttemptFailed(fullMessage)
+    }
+
+    private fun onSyncAttemptFailed(message: String) {
+        Log.e(TAG, "GATT sync attempt failed and cleaned up: $message")
+        cancelAllSyncTimers()
+        clearSyncOperationState()
+        isBonding = false
+        pendingBondGatt = null
+        val gatt = bluetoothGatt
+        if (gatt != null) {
+            gattClosingForSyncFailure = gatt
+            bluetoothGatt = null
+            try {
+                gatt.disconnect()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error disconnecting GATT after sync failure: ${e.message}")
+            }
+            try {
+                gatt.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing GATT after sync failure: ${e.message}")
+            }
+        }
+        cancelPendingPasswordOperation("Connection lost", clearInFlight = true)
+        negotiatedMtu = PasswordAdminMtu.MIN_MTU
+        _connectionState.value = BleConnectionState.Error(message)
+    }
+
+    private fun cancelAllSyncTimers() {
+        syncWatchdog.cancel()
+        bondTimeoutSlot.cancel()
+        connectDelaySlot.cancel()
+    }
+
+    private fun clearSyncOperationState() {
+        activeConnectionToken = null
+        activeMtuToken = null
+        activeDiscoveryToken = null
+        activeOffsetWriteToken = null
+        activeReadToken = null
+        activeLayoutWriteToken = null
+        activeMacroIdWriteToken = null
+        activeMacroWriteToken = null
+        readRetryBudget.reset()
+        currentReading = null
+        readingByteBuffer.clear()
+        characteristicReadQueue.clear()
+        pendingOffsetWrite = false
+        currentOffset = 0
+        cachedLayoutData = null
+        cachedKeycodesData = null
+        cachedMacroData = emptyMap()
+        layoutUpdateData = null
+        updateChunks.clear()
+        currentUpdateChunkIndex = 0
+        macroUpdateData = emptyMap()
+        macroUpdateQueue.clear()
+        currentMacroUpdating = null
+        macroUpdatesDeferred = false
+    }
+
     private fun isSyncQueueIdle(): Boolean {
-        return currentReading == null &&
+        return !syncWatchdog.isActive &&
+            currentReading == null &&
             characteristicReadQueue.isEmpty() &&
             !pendingOffsetWrite &&
+            activeReadToken == null &&
+            activeOffsetWriteToken == null &&
+            activeLayoutWriteToken == null &&
+            activeMacroIdWriteToken == null &&
+            activeMacroWriteToken == null &&
             layoutUpdateData == null &&
             updateChunks.isEmpty() &&
             macroUpdateData.isEmpty() &&
             macroUpdateQueue.isEmpty() &&
             currentMacroUpdating == null &&
-            pendingMacroUpdateCallback == null
+            !macroUpdatesDeferred
     }
 
     private suspend fun awaitSyncQueueIdleForPasswordBackup() {
@@ -2209,39 +2766,13 @@ class BleService(private val context: Context) {
         cancelPendingPasswordOperation("Disconnected", clearInFlight = true)
         negotiatedMtu = PasswordAdminMtu.MIN_MTU
 
-        // Remove any pending handler callbacks
-        handler.removeCallbacksAndMessages(null)
-
-        readRetryCount = 0
-        // Clear read operation state
-        currentReading = null
-        readingByteBuffer.clear()
-        // Clear the characteristic read queue
-        characteristicReadQueue.clear()
-
-        pendingOffsetWrite = false
-        currentOffset = 0
-
-        // Clear cached data
-        cachedLayoutData = null
-        cachedKeycodesData = null
-        cachedMacroData = emptyMap()
-
-        // Clear update operation state
-        layoutUpdateData = null
-        updateChunks.clear()
-        currentUpdateChunkIndex = 0
-
-        // Clear macro update state
-        macroUpdateData = emptyMap()
-        macroUpdateQueue.clear()
-        currentMacroUpdating = null
-        
-        // Clear macro callbacks to prevent stale callback execution
-        pendingMacroUpdateCallback = null
+        // Cancel only our scoped timers (never remove unrelated Handler callbacks)
+        cancelAllSyncTimers()
+        clearSyncOperationState()
 
         // Clear bonding state
         isBonding = false
+        pendingBondGatt = null
 
         Log.d(TAG, "All operation state variables cleared")
     }
