@@ -144,6 +144,31 @@ arrays are zeroed after use. There is no input/typing-to-host action and no
 keyboard Report Target switching in the App; on-device Input Password remains a
 keyboard-only feature. No new permissions or storage are added.
 
+## Troubleshooting: firmware upgrades and a stale Bluetooth GATT cache
+
+After a firmware update that changes BLE GATT attributes — for example adding
+the password/admin characteristics or changing characteristic handle ranges on
+the `0x181C` service — Android may keep a stale cached GATT database for the
+previously bonded keyboard. Syncing can then stall or fail even though the
+keyboard firmware is healthy.
+
+If sync stalls or fails with a timeout, a missing service/characteristic, or a
+stale-GATT hint:
+
+1. Forget/unpair the keyboard in Android Bluetooth settings.
+2. Clear the keyboard bond on the keyboard (follow the firmware instructions).
+3. Re-pair the keyboard in Android Bluetooth settings.
+4. If pairing still fails, turn Bluetooth off and on (or restart the phone) and
+   try again.
+5. Scan, connect and retry sync.
+
+The App now bounds each GATT connection, MTU, service-discovery, read, write,
+offset, and update wait, and shows a forget/unpair + re-pair hint on timeout or
+missing GATT attributes instead of waiting indefinitely on SYNCHING. A single
+sync attempt also has an overall timeout. Re-pairing is the recovery for a stale
+cached GATT database; the App does not modify firmware or clear Android's
+Bluetooth cache automatically.
+
 ## Requirements
 
 - Android device with Bluetooth LE support
