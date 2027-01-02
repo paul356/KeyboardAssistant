@@ -324,6 +324,7 @@ fun SimplifiedMainScreen(
     val macroState by viewModel.macroState.collectAsState()
     val passwordsState by viewModel.passwordsState.collectAsState()
     val isExportingBackup by viewModel.passwordsExporting.collectAsState()
+    val localBackupStatus by viewModel.localBackupStatus.collectAsState()
     val passwordAdminSupported by viewModel.passwordAdminSupported.collectAsState()
     val passwordManagementState by viewModel.passwordManagementState.collectAsState()
 
@@ -426,6 +427,7 @@ fun SimplifiedMainScreen(
                         onDeletePassword = { targetName, localPassword ->
                             viewModel.deletePassword(targetName, localPassword)
                         },
+                        localBackupStatus = localBackupStatus,
                         modifier = Modifier.fillMaxSize()
                     )
                 }

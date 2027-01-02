@@ -96,6 +96,7 @@ fun PasswordsScreen(
         localPassword: String
     ) -> Unit,
     onDeletePassword: (targetName: String, localPassword: String) -> Unit,
+    localBackupStatus: LocalBackupStatus,
     modifier: Modifier = Modifier
 ) {
     val records = (state as? PasswordsUiState.Records)?.records ?: emptyList()
@@ -222,6 +223,31 @@ fun PasswordsScreen(
                 Text("Export Backup")
             }
         }
+        Spacer(modifier = Modifier.height(6.dp))
+
+        val localBackupText = LocalBackupStatusFormatter.format(localBackupStatus)
+        Text(
+            text = localBackupText.message,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (localBackupText.isError) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+        )
+        localBackupText.lastSavedMessage?.let { lastSaved ->
+            Text(
+                text = lastSaved,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Text(
+            text = "Local backups stay in app-private storage; clearing App data or " +
+                "uninstalling removes the local snapshot. Exported files remain user-managed.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
         val pageFeedback = managementState.feedback
         if (pageFeedback != null && dialog == null) {

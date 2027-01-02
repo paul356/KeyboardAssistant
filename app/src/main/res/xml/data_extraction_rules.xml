@@ -5,15 +5,11 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- Local encrypted vault snapshots are excluded from cloud backup. -->
+        <exclude domain="file" path="vault-backup"/>
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <!-- Local encrypted vault snapshots are excluded from device transfer. -->
+        <exclude domain="file" path="vault-backup"/>
     </device-transfer>
-    -->
 </data-extraction-rules>
