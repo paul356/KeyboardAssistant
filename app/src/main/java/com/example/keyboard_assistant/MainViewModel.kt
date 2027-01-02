@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -146,6 +148,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var passwordAdminGeneration = 0
     private var activePasswordAdminRequest: PasswordAdminRequest? = null
     private var vaultSyncLoadToken = 0L
+    private val vaultSyncMutex = Mutex()
+    private var vaultSyncEpoch = 0L
 
     private data class KeyboardVaultData(
         val address: String,
@@ -321,6 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val passwordPhase = passwordConnectionPhase(state)
                 if (passwordPhase != PasswordConnectionPhase.CONNECTED) {
+                    vaultSyncEpoch++
                     cancelPasswordVaultRead()
                     cancelPasswordAdminOperation()
                     _passwordAdminSupported.value = false
@@ -333,6 +338,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val addressRaw = (state as? BleConnectionState.Connected)?.deviceAddress
                         ?: _syncTargetDevice.value
                     if (VaultCacheAddress.normalize(addressRaw) != _vaultSyncState.value.address) {
+                        cancelPasswordVaultRead()
+                        cancelPasswordAdminOperation()
                         loadVaultSyncDiskState(addressRaw, reset = true)
                     }
                     if (_vaultSyncState.value.keyboard is KeyboardSyncState.Disconnected) {
@@ -380,28 +387,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val token = ++vaultSyncLoadToken
         val normalized = VaultCacheAddress.normalize(addressRaw)
         if (reset) {
+            vaultSyncEpoch++
             lastKeyboardVault = null
             _vaultSyncState.value = PasswordVaultSyncStateReducer.onTargetChanged(
                 _vaultSyncState.value,
                 normalized
             )
         } else {
-            _vaultSyncState.value = _vaultSyncState.value.copy(
-                address = normalized,
-                loading = true
+            _vaultSyncState.value = PasswordVaultSyncStateReducer.onLoading(
+                _vaultSyncState.value.copy(address = normalized)
             )
         }
         viewModelScope.launch {
-            val disk = vaultSyncCoordinator.loadSnapshot(normalized)
-            if (token != vaultSyncLoadToken) return@launch
-            val state = _vaultSyncState.value
-            if (normalized != null && state.address != normalized) return@launch
-            _vaultSyncState.value = state.copy(
-                address = normalized,
-                cache = disk.cache,
-                legacySnapshot = disk.legacySnapshot,
-                loading = false
-            )
+            vaultSyncMutex.withLock {
+                if (token != vaultSyncLoadToken) return@withLock
+                val disk = vaultSyncCoordinator.loadSnapshot(normalized)
+                if (token != vaultSyncLoadToken) return@withLock
+                val state = _vaultSyncState.value
+                if (normalized != null && state.address != normalized) return@withLock
+                _vaultSyncState.value = state.copy(
+                    address = normalized,
+                    cache = disk.cache,
+                    legacySnapshot = disk.legacySnapshot,
+                    loading = false
+                )
+            }
         }
     }
 
@@ -643,6 +653,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .putString("syncTargetDeviceName", deviceName)
             .apply()
         cancelPasswordVaultRead()
+        cancelPasswordAdminOperation()
         loadVaultSyncDiskState(deviceAddress, reset = true)
         hideDeviceSelectionDialog()
 
@@ -660,6 +671,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .remove("syncTargetDevice")
             .remove("syncTargetDeviceName")
             .apply()
+        cancelPasswordVaultRead()
+        cancelPasswordAdminOperation()
         loadVaultSyncDiskState(null, reset = true)
         disconnect()
     }
@@ -1290,13 +1303,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun readKeyboardRevisionState(): KeyboardSyncState {
-        return when (val result = vaultRevisionReader.readRevision()) {
-            is VaultRevisionResult.Supported ->
-                KeyboardSyncState.initialized(result.revision)
-            VaultRevisionResult.Unsupported ->
-                KeyboardSyncState.revisionUnsupported()
-            is VaultRevisionResult.Cancelled -> KeyboardSyncState.NotSynced
-            is VaultRevisionResult.Error -> KeyboardSyncState.NotSynced
+        return KeyboardSyncStateMapper.fromRevisionResult(vaultRevisionReader.readRevision())
+    }
+
+    private fun setVaultSyncBusy(busy: Boolean) {
+        _vaultSyncState.value = PasswordVaultSyncStateReducer.onBusy(
+            _vaultSyncState.value,
+            busy
+        )
+    }
+
+    private fun clearVaultSyncBusyIfCurrent(epoch: Long) {
+        if (epoch == vaultSyncEpoch) {
+            setVaultSyncBusy(false)
         }
     }
 
@@ -1381,10 +1400,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is PasswordVaultSyncDecision.ReplaceCacheFromKeyboard -> true
                 else -> false
             }
+            var legacyRetirementAttempted = false
             if (shouldReplace) {
                 if (VaultCacheAddress.normalize(currentSyncAddressRaw()) != normalizedAddress) {
                     return null
                 }
+                legacyRetirementAttempted = retireLegacy
                 val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
                     address = normalizedAddress,
                     revision = keyboardRevision,
@@ -1392,7 +1413,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     meta = meta,
                     records = records,
                     savedAt = vaultSyncCoordinator.currentTimestamp(),
-                    retireLegacySnapshot = retireLegacy
+                    retireLegacySnapshot = retireLegacy,
+                    expectedPrevious = disk.cache.toExpectedPreviousCache(),
+                    allowRevisionDowngrade = false
                 )
                 if (!isCurrent()) return null
                 when (writeResult) {
@@ -1401,10 +1424,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             snapshot,
                             VaultCacheReadResult.Loaded(writeResult.entry)
                         )
-                        if (retireLegacy) {
+                        if (retireLegacy && !writeResult.legacyRetirementPending) {
                             snapshot = snapshot.copy(
                                 legacySnapshot = LegacySnapshotReadResult.Missing,
                                 legacyMigrationConfirmed = false
+                            )
+                        } else if (writeResult.legacyRetirementPending) {
+                            Log.w(
+                                TAG,
+                                "Legacy snapshot retirement pending: " +
+                                    (writeResult.legacyRetirementErrorClassName ?: "unknown")
                             )
                         }
                     }
@@ -1418,6 +1447,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     VaultCacheOperationResult.NoLocalCache -> Unit
                 }
             }
+            if (!legacyRetirementAttempted &&
+                snapshot.legacyMigrationConfirmed &&
+                snapshot.legacySnapshot is LegacySnapshotReadResult.Present &&
+                snapshot.cache is VaultCacheReadResult.Loaded
+            ) {
+                when (val retirement = vaultSyncCoordinator.retireLegacySnapshot()) {
+                    LegacyRetirementResult.Retired,
+                    LegacyRetirementResult.Missing -> {
+                        snapshot = snapshot.copy(
+                            legacySnapshot = LegacySnapshotReadResult.Missing,
+                            legacyMigrationConfirmed = false
+                        )
+                    }
+                    is LegacyRetirementResult.Failed ->
+                        Log.w(
+                            TAG,
+                            "Legacy snapshot retirement retry failed: ${retirement.errorClassName}"
+                        )
+                }
+            }
+        } else {
+            lastKeyboardVault = null
         }
         if (isCurrent()) {
             _vaultSyncState.value = snapshot
@@ -1430,7 +1481,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Only valid parsed records are kept; malformed records are listed by name.
      */
     fun refreshPasswords() {
-        if (_passwordManagementState.value.busy) {
+        if (_passwordManagementState.value.busy || _vaultSyncState.value.busy ||
+            _vaultSyncState.value.loading
+        ) {
             return
         }
         val connectionState = _keyboardState.value.bleConnectionState
@@ -1447,53 +1500,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         cancelPasswordVaultRead()
         val generation = passwordVaultGeneration
+        val epoch = vaultSyncEpoch
         passwordVaultJob = viewModelScope.launch {
-            _passwordsState.value = PasswordsUiState.Loading
-            val result = try {
-                bleService.readPasswordVault()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                VaultReadResult.Error("Password vault read failed: ${e.javaClass.simpleName}")
-            }
-            if (generation != passwordVaultGeneration) {
-                return@launch
-            }
-            if (result is VaultReadResult.Cancelled) {
-                if (_keyboardState.value.bleConnectionState is BleConnectionState.Connected) {
-                    _passwordsState.value = PasswordsUiState.Error(
-                        "Password vault read was interrupted by another keyboard operation"
-                    )
+            vaultSyncMutex.withLock {
+                if (generation != passwordVaultGeneration || epoch != vaultSyncEpoch) {
+                    return@withLock
                 }
-                return@launch
-            }
-            val nextState = PasswordVaultStateReducer.fromVaultResult(result)
-            _passwordsState.value = nextState
-            if (result is VaultReadResult.Unsupported) {
-                _passwordAdminSupported.value = false
-            } else {
-                _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
-            }
-            if (result !is VaultReadResult.Error && result !is VaultReadResult.Cancelled) {
-                _passwordManagementState.value =
-                    PasswordManagementReducer.onRefreshCompleted(_passwordManagementState.value)
-            }
-            val deviceName = passwordBackupDeviceName()
-            val decision = applyKeyboardSyncRead(
-                result = result,
-                deviceName = deviceName,
-                addressRaw = currentSyncAddressRaw(),
-                isCurrent = { generation == passwordVaultGeneration }
-            )
-            if (decision == PasswordVaultSyncDecision.UnsupportedFirmware &&
-                _vaultSyncState.value.cache is VaultCacheReadResult.Missing &&
-                generation == passwordVaultGeneration
-            ) {
-                // Old-firmware fallback only (never while a v3 per-address cache exists).
-                localBackupCoordinator.prepareRefreshBackup(
-                    result = result,
-                    deviceName = deviceName
-                )?.let { scheduleLocalVaultBackup(it) }
+                setVaultSyncBusy(true)
+                try {
+                    _passwordsState.value = PasswordsUiState.Loading
+                    val result = try {
+                        bleService.readPasswordVault()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        VaultReadResult.Error(
+                            "Password vault read failed: ${e.javaClass.simpleName}"
+                        )
+                    }
+                    if (generation != passwordVaultGeneration || epoch != vaultSyncEpoch) {
+                        return@withLock
+                    }
+                    if (result is VaultReadResult.Cancelled) {
+                        if (_keyboardState.value.bleConnectionState is BleConnectionState.Connected) {
+                            _passwordsState.value = PasswordsUiState.Error(
+                                "Password vault read was interrupted by another keyboard operation"
+                            )
+                        }
+                        return@withLock
+                    }
+                    val nextState = PasswordVaultStateReducer.fromVaultResult(result)
+                    _passwordsState.value = nextState
+                    if (result is VaultReadResult.Unsupported) {
+                        _passwordAdminSupported.value = false
+                    } else {
+                        _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
+                    }
+                    if (result !is VaultReadResult.Error && result !is VaultReadResult.Cancelled) {
+                        _passwordManagementState.value =
+                            PasswordManagementReducer.onRefreshCompleted(
+                                _passwordManagementState.value
+                            )
+                    }
+                    val deviceName = passwordBackupDeviceName()
+                    val decision = applyKeyboardSyncRead(
+                        result = result,
+                        deviceName = deviceName,
+                        addressRaw = currentSyncAddressRaw(),
+                        isCurrent = {
+                            generation == passwordVaultGeneration && epoch == vaultSyncEpoch
+                        }
+                    )
+                    if (decision == PasswordVaultSyncDecision.UnsupportedFirmware &&
+                        _vaultSyncState.value.cache is VaultCacheReadResult.Missing &&
+                        generation == passwordVaultGeneration && epoch == vaultSyncEpoch
+                    ) {
+                        // Old-firmware fallback only for genuinely unsupported firmware
+                        // (never transient revision errors or while a v3 cache exists).
+                        localBackupCoordinator.prepareRefreshBackup(
+                            result = result,
+                            deviceName = deviceName
+                        )?.let { scheduleLocalVaultBackup(it) }
+                    }
+                } finally {
+                    if (generation == passwordVaultGeneration && epoch == vaultSyncEpoch) {
+                        clearVaultSyncBusyIfCurrent(epoch)
+                    }
+                }
             }
         }
     }
@@ -1514,6 +1587,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun rejectIfAdminUnavailable(opcode: Int): Boolean {
+        if (_vaultSyncState.value.busy || _vaultSyncState.value.loading) {
+            showUserMessage("Password sync operation in progress")
+            return true
+        }
         val current = _passwordManagementState.value
         val connected = _keyboardState.value.bleConnectionState is BleConnectionState.Connected
         val decision = PasswordAdminEntryGuard.evaluate(
@@ -1782,46 +1859,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val requiresReload = outcome is PasswordAdminOutcome.Completed &&
             PasswordManagementPolicy.requiresReload(opcode, outcome.result.status)
         if (requiresReload) {
-            val result = try {
-                bleService.readPasswordVault()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                VaultReadResult.Error("Password vault read failed: ${e.javaClass.simpleName}")
-            }
-            if (generation != passwordAdminGeneration) return
-            val currentBefore = _passwordsState.value
-            val reloadedState = PasswordVaultStateReducer.fromVaultResult(result)
-            val nextState = PasswordManagementFlow.nextVaultState(
-                current = currentBefore,
-                opcode = opcode,
-                outcome = outcome,
-                reloadedState = reloadedState
-            )
-            _passwordsState.value = nextState
-            _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
-            reloadedOk = result is VaultReadResult.Uninitialized ||
-                result is VaultReadResult.Empty ||
-                result is VaultReadResult.Records
-            val deviceName = passwordBackupDeviceName()
-            val syncDecision = applyKeyboardSyncRead(
-                result = result,
-                deviceName = deviceName,
-                addressRaw = currentSyncAddressRaw(),
-                isCurrent = { generation == passwordAdminGeneration }
-            )
-            if (reloadedOk &&
-                syncDecision == PasswordVaultSyncDecision.UnsupportedFirmware &&
-                _vaultSyncState.value.cache is VaultCacheReadResult.Missing
-            ) {
-                pendingLocalBackup = localBackupCoordinator.prepareAdminReloadBackup(
-                    current = currentBefore,
-                    opcode = opcode,
-                    outcome = outcome,
-                    reloadedState = reloadedState,
-                    reloadedOk = reloadedOk,
-                    deviceName = deviceName
-                )
+            val epoch = vaultSyncEpoch
+            vaultSyncMutex.withLock {
+                if (generation != passwordAdminGeneration || epoch != vaultSyncEpoch) {
+                    return@withLock
+                }
+                setVaultSyncBusy(true)
+                try {
+                    val result = try {
+                        bleService.readPasswordVault()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        VaultReadResult.Error(
+                            "Password vault read failed: ${e.javaClass.simpleName}"
+                        )
+                    }
+                    if (generation != passwordAdminGeneration || epoch != vaultSyncEpoch) {
+                        return@withLock
+                    }
+                    val currentBefore = _passwordsState.value
+                    val reloadedState = PasswordVaultStateReducer.fromVaultResult(result)
+                    val nextState = PasswordManagementFlow.nextVaultState(
+                        current = currentBefore,
+                        opcode = opcode,
+                        outcome = outcome,
+                        reloadedState = reloadedState
+                    )
+                    _passwordsState.value = nextState
+                    _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
+                    reloadedOk = result is VaultReadResult.Uninitialized ||
+                        result is VaultReadResult.Empty ||
+                        result is VaultReadResult.Records
+                    val deviceName = passwordBackupDeviceName()
+                    val syncDecision = applyKeyboardSyncRead(
+                        result = result,
+                        deviceName = deviceName,
+                        addressRaw = currentSyncAddressRaw(),
+                        isCurrent = {
+                            generation == passwordAdminGeneration &&
+                                epoch == vaultSyncEpoch
+                        }
+                    )
+                    if (reloadedOk &&
+                        syncDecision == PasswordVaultSyncDecision.UnsupportedFirmware &&
+                        _vaultSyncState.value.cache is VaultCacheReadResult.Missing
+                    ) {
+                        pendingLocalBackup = localBackupCoordinator.prepareAdminReloadBackup(
+                            current = currentBefore,
+                            opcode = opcode,
+                            outcome = outcome,
+                            reloadedState = reloadedState,
+                            reloadedOk = reloadedOk,
+                            deviceName = deviceName
+                        )
+                    }
+                } finally {
+                    if (generation == passwordAdminGeneration && epoch == vaultSyncEpoch) {
+                        clearVaultSyncBusyIfCurrent(epoch)
+                    }
+                }
             }
         }
         if (generation != passwordAdminGeneration) return
@@ -1926,6 +2023,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun importGateUnavailableMessage(reason: ImportGateReason): String {
+        return when (reason) {
+            ImportGateReason.ALLOWED -> "Import is available"
+            ImportGateReason.DISCONNECTED -> "Connect to the keyboard before importing"
+            ImportGateReason.NOT_SYNCED -> "Refresh the password vault before importing"
+            ImportGateReason.BUSY -> "Password sync operation in progress"
+            ImportGateReason.UNSUPPORTED_FIRMWARE ->
+                "Firmware update required: vault revision is unsupported"
+            ImportGateReason.KEYBOARD_NO_VAULT ->
+                "The keyboard has no initialized password vault"
+            ImportGateReason.CACHE_MISSING -> "No local cache for this keyboard"
+            ImportGateReason.CACHE_CORRUPT -> "Local cache is unreadable"
+            ImportGateReason.CACHE_LEGACY -> "Legacy local cache has no revision"
+            ImportGateReason.CACHE_ADDRESS_MISMATCH ->
+                "Local cache belongs to a different keyboard address"
+            ImportGateReason.PENDING_LOCAL_CHANGES ->
+                "Local changes are already pending sync"
+            ImportGateReason.VERSION_MISMATCH ->
+                "Local cache is older than the keyboard vault"
+            ImportGateReason.CONFLICT -> "Local cache is newer than the keyboard vault"
+        }
+    }
+
     /**
      * Downstream API: marks the current address cache as having local changes
      * pending sync (used by JSON import and local add/edit/delete).
@@ -1936,16 +2056,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showUserMessage(PasswordVaultExportGate.unavailableMessage(ExportGateReason.NO_CACHE))
             return
         }
+        val epoch = vaultSyncEpoch
         viewModelScope.launch {
-            when (val result = vaultSyncCoordinator.markLocalChangePending(address)) {
-                is VaultCacheOperationResult.Saved ->
-                    applyCacheMutationResult(address, result)
-                VaultCacheOperationResult.NoLocalCache ->
-                    showUserMessage("No local cache for this keyboard")
-                is VaultCacheOperationResult.Rejected ->
-                    showUserMessage("Local cache cannot be updated: ${result.reason}")
-                is VaultCacheOperationResult.Failed ->
-                    Log.w(TAG, "Local cache pending update failed: ${result.errorClassName}")
+            vaultSyncMutex.withLock {
+                if (epoch != vaultSyncEpoch || currentSyncAddress() != address) return@withLock
+                setVaultSyncBusy(true)
+                try {
+                    when (val result = vaultSyncCoordinator.markLocalChangePending(address)) {
+                        is VaultCacheOperationResult.Saved ->
+                            applyCacheMutationResult(address, result, epoch)
+                        VaultCacheOperationResult.NoLocalCache ->
+                            showUserMessage("No local cache for this keyboard")
+                        is VaultCacheOperationResult.Rejected ->
+                            showUserMessage("Local cache cannot be updated: ${result.reason}")
+                        is VaultCacheOperationResult.Failed ->
+                            Log.w(
+                                TAG,
+                                "Local cache pending update failed: ${result.errorClassName}"
+                            )
+                    }
+                } finally {
+                    clearVaultSyncBusyIfCurrent(epoch)
+                }
             }
         }
     }
@@ -1958,16 +2090,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         address: String,
         revision: ULong
     ) {
+        val epoch = vaultSyncEpoch
         viewModelScope.launch {
-            when (val result = vaultSyncCoordinator.markAcceptedByKeyboard(address, revision)) {
-                is VaultCacheOperationResult.Saved ->
-                    applyCacheMutationResult(VaultCacheAddress.normalize(address), result)
-                VaultCacheOperationResult.NoLocalCache ->
-                    showUserMessage("No local cache for this keyboard")
-                is VaultCacheOperationResult.Rejected ->
-                    showUserMessage("Local cache was not marked synced: ${result.reason}")
-                is VaultCacheOperationResult.Failed ->
-                    Log.w(TAG, "Local cache accept update failed: ${result.errorClassName}")
+            vaultSyncMutex.withLock {
+                if (epoch != vaultSyncEpoch) return@withLock
+                setVaultSyncBusy(true)
+                try {
+                    when (val result = vaultSyncCoordinator.markAcceptedByKeyboard(address, revision)) {
+                        is VaultCacheOperationResult.Saved ->
+                            applyCacheMutationResult(address, result, epoch)
+                        VaultCacheOperationResult.NoLocalCache ->
+                            showUserMessage("No local cache for this keyboard")
+                        is VaultCacheOperationResult.Rejected ->
+                            showUserMessage("Local cache was not marked synced: ${result.reason}")
+                        is VaultCacheOperationResult.Failed ->
+                            Log.w(TAG, "Local cache accept update failed: ${result.errorClassName}")
+                    }
+                } finally {
+                    clearVaultSyncBusyIfCurrent(epoch)
+                }
             }
         }
     }
@@ -1978,33 +2119,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Downstream API: pure import result applied to the active address cache
-     * (A = A_old + 1, pending=true). Never touches the keyboard or SAF.
+     * Downstream API: applies a parsed backup to the active address cache only
+     * when the production ImportGate allows it (A = A_old + 1, pending=true).
+     * Never touches the keyboard or SAF.
      */
     fun importBackupIntoLocalCache(parsed: ParsedPasswordBackup) {
-        val address = currentSyncAddress()
-        if (address == null) {
-            showUserMessage("No local cache for this keyboard")
+        val initial = _vaultSyncState.value
+        if (initial.loading || initial.busy) {
+            showUserMessage(importGateUnavailableMessage(ImportGateReason.BUSY))
             return
         }
+        val initialGate = initial.importGate
+        if (!initialGate.allowed) {
+            showUserMessage(importGateUnavailableMessage(initialGate.reason))
+            return
+        }
+        val address = currentSyncAddress()
+        if (address == null || initial.address != address) {
+            showUserMessage(importGateUnavailableMessage(ImportGateReason.CACHE_ADDRESS_MISMATCH))
+            return
+        }
+        val epoch = vaultSyncEpoch
+        val initialExpected = initial.cache.toExpectedPreviousCache()
         viewModelScope.launch {
-            when (val result = vaultSyncCoordinator.importBackup(address, parsed)) {
-                is VaultCacheOperationResult.Saved ->
-                    applyCacheMutationResult(address, result)
-                VaultCacheOperationResult.NoLocalCache ->
-                    showUserMessage("No local cache for this keyboard")
-                is VaultCacheOperationResult.Rejected ->
-                    showUserMessage("Backup cannot be imported: ${result.reason}")
-                is VaultCacheOperationResult.Failed ->
-                    Log.w(TAG, "Local cache import failed: ${result.errorClassName}")
+            vaultSyncMutex.withLock {
+                if (epoch != vaultSyncEpoch || currentSyncAddress() != address) return@withLock
+                val current = _vaultSyncState.value
+                if (current.loading || current.busy) {
+                    showUserMessage(importGateUnavailableMessage(ImportGateReason.BUSY))
+                    return@withLock
+                }
+                if (current.address != address) return@withLock
+                val gate = current.importGate
+                if (!gate.allowed) {
+                    showUserMessage(importGateUnavailableMessage(gate.reason))
+                    return@withLock
+                }
+                if (current.cache.toExpectedPreviousCache() != initialExpected) {
+                    showUserMessage("Local cache changed; review before importing again")
+                    return@withLock
+                }
+                val expected = current.cache.toExpectedPreviousCache()
+                setVaultSyncBusy(true)
+                try {
+                    val result = vaultSyncCoordinator.importBackup(
+                        address = address,
+                        backup = parsed,
+                        gate = gate,
+                        savedAt = vaultSyncCoordinator.currentTimestamp(),
+                        expectedPrevious = expected
+                    )
+                    when (result) {
+                        is VaultCacheOperationResult.Saved ->
+                            applyCacheMutationResult(address, result, epoch)
+                        VaultCacheOperationResult.NoLocalCache ->
+                            showUserMessage("No local cache for this keyboard")
+                        is VaultCacheOperationResult.Rejected ->
+                            showUserMessage("Backup cannot be imported: ${result.reason}")
+                        is VaultCacheOperationResult.Failed ->
+                            Log.w(TAG, "Local cache import failed: ${result.errorClassName}")
+                    }
+                } finally {
+                    clearVaultSyncBusyIfCurrent(epoch)
+                }
             }
         }
     }
 
     private fun applyCacheMutationResult(
         address: String?,
-        result: VaultCacheOperationResult.Saved
+        result: VaultCacheOperationResult.Saved,
+        epoch: Long = vaultSyncEpoch
     ) {
+        if (epoch != vaultSyncEpoch) return
         val normalized = VaultCacheAddress.normalize(address) ?: return
         val state = _vaultSyncState.value
         if (state.address != normalized) return
@@ -2019,39 +2206,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * the local cache with A=K and pending=false. Never auto-invoked.
      */
     fun useKeyboardVersion() {
-        val state = _vaultSyncState.value
-        val resolution = PasswordVaultSyncResolver.useKeyboardVersion(state.engineInput)
-        if (resolution !is VaultSyncResolution.ReplaceLocalWithKeyboard) {
-            val reason = (resolution as? VaultSyncResolution.Rejected)?.reason
+        val initial = _vaultSyncState.value
+        if (initial.loading || initial.busy) {
+            showUserMessage("Password sync operation in progress")
+            return
+        }
+        val initialResolution = PasswordVaultSyncResolver.useKeyboardVersion(initial.engineInput)
+        if (initialResolution !is VaultSyncResolution.ReplaceLocalWithKeyboard) {
+            val reason = (initialResolution as? VaultSyncResolution.Rejected)?.reason
                 ?: "No local conflict to resolve"
             showUserMessage(reason)
             return
         }
         val address = currentSyncAddress()
-        val data = lastKeyboardVault
-        if (address == null || data == null || data.address != address ||
-            data.revision != resolution.keyboardRevision
-        ) {
+        if (address == null || initial.address != address) {
             showUserMessage("Refresh the password vault before resolving the conflict")
             return
         }
+        val epoch = vaultSyncEpoch
+        val initialCache = initial.cache.toExpectedPreviousCache()
+        val initialKeyboard = initial.keyboard
         viewModelScope.launch {
-            val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
-                address = address,
-                revision = data.revision,
-                deviceName = data.deviceName,
-                meta = data.meta,
-                records = data.records,
-                savedAt = vaultSyncCoordinator.currentTimestamp(),
-                retireLegacySnapshot = false
-            )
-            when (writeResult) {
-                is VaultCacheOperationResult.Saved -> applyCacheMutationResult(address, writeResult)
-                is VaultCacheOperationResult.Failed ->
-                    Log.w(TAG, "Local cache conflict resolution failed: ${writeResult.errorClassName}")
-                is VaultCacheOperationResult.Rejected ->
-                    showUserMessage("Local cache could not be replaced: ${writeResult.reason}")
-                VaultCacheOperationResult.NoLocalCache -> Unit
+            vaultSyncMutex.withLock {
+                if (epoch != vaultSyncEpoch || currentSyncAddress() != address) return@withLock
+                val current = _vaultSyncState.value
+                if (current.loading || current.busy) {
+                    showUserMessage("Password sync operation in progress")
+                    return@withLock
+                }
+                if (current.address != address) return@withLock
+                if (current.keyboard != initialKeyboard ||
+                    current.cache.toExpectedPreviousCache() != initialCache
+                ) {
+                    showUserMessage("Password vault changed; review the conflict again")
+                    return@withLock
+                }
+                val resolution = PasswordVaultSyncResolver.useKeyboardVersion(current.engineInput)
+                if (resolution !is VaultSyncResolution.ReplaceLocalWithKeyboard) {
+                    val reason = (resolution as? VaultSyncResolution.Rejected)?.reason
+                        ?: "No local conflict to resolve"
+                    showUserMessage(reason)
+                    return@withLock
+                }
+                val data = lastKeyboardVault
+                val synced = current.keyboard as? KeyboardSyncState.Synced
+                if (data == null || data.address != address ||
+                    synced == null || !synced.hasVault || !synced.revisionSupported ||
+                    synced.revision == null || synced.revision != data.revision ||
+                    resolution.keyboardRevision != data.revision
+                ) {
+                    showUserMessage("Refresh the password vault before resolving the conflict")
+                    return@withLock
+                }
+                val expected = current.cache.toExpectedPreviousCache()
+                setVaultSyncBusy(true)
+                try {
+                    val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
+                        address = address,
+                        revision = data.revision,
+                        deviceName = data.deviceName,
+                        meta = data.meta,
+                        records = data.records,
+                        savedAt = vaultSyncCoordinator.currentTimestamp(),
+                        retireLegacySnapshot = resolution.retireLegacySnapshot,
+                        expectedPrevious = expected,
+                        allowRevisionDowngrade = true
+                    )
+                    when (writeResult) {
+                        is VaultCacheOperationResult.Saved ->
+                            applyCacheMutationResult(address, writeResult, epoch)
+                        is VaultCacheOperationResult.Failed ->
+                            Log.w(
+                                TAG,
+                                "Local cache conflict resolution failed: " +
+                                    writeResult.errorClassName
+                            )
+                        is VaultCacheOperationResult.Rejected ->
+                            showUserMessage("Local cache could not be replaced: ${writeResult.reason}")
+                        VaultCacheOperationResult.NoLocalCache -> Unit
+                    }
+                } finally {
+                    clearVaultSyncBusyIfCurrent(epoch)
+                }
             }
         }
     }
@@ -2063,47 +2299,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * retired; otherwise migration waits for the next successful sync.
      */
     fun confirmLegacyMigration() {
-        val state = _vaultSyncState.value
-        if (state.legacySnapshot !is LegacySnapshotReadResult.Present ||
-            state.cache !is VaultCacheReadResult.Missing
-        ) {
+        val initial = _vaultSyncState.value
+        if (initial.loading || initial.busy) {
+            showUserMessage("Password sync operation in progress")
             return
         }
-        val confirmedState = PasswordVaultSyncStateReducer.onLegacyMigrationConfirmed(state)
+        if (initial.legacySnapshot !is LegacySnapshotReadResult.Present) return
+        val retryOnly = initial.cache is VaultCacheReadResult.Loaded
+        if (!retryOnly && initial.cache !is VaultCacheReadResult.Missing) return
+        val confirmedState = PasswordVaultSyncStateReducer.onLegacyMigrationConfirmed(initial)
         _vaultSyncState.value = confirmedState
-        if (confirmedState.decision != PasswordVaultSyncDecision.InitializeCacheAndRetireLegacy) {
-            return
-        }
         val address = currentSyncAddress()
-        val data = lastKeyboardVault
-        if (address == null || data == null || data.address != address) return
+        if (address == null || initial.address != address) return
+        val epoch = vaultSyncEpoch
         viewModelScope.launch {
-            val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
-                address = address,
-                revision = data.revision,
-                deviceName = data.deviceName,
-                meta = data.meta,
-                records = data.records,
-                savedAt = vaultSyncCoordinator.currentTimestamp(),
-                retireLegacySnapshot = true
-            )
-            if (writeResult is VaultCacheOperationResult.Saved) {
+            vaultSyncMutex.withLock {
+                if (epoch != vaultSyncEpoch || currentSyncAddress() != address) return@withLock
                 val current = _vaultSyncState.value
-                if (current.address == address) {
-                    _vaultSyncState.value = current.copy(
-                        cache = VaultCacheReadResult.Loaded(writeResult.entry),
-                        legacySnapshot = LegacySnapshotReadResult.Missing,
-                        legacyMigrationConfirmed = false,
-                        loading = false
-                    )
+                if (current.loading || current.busy) return@withLock
+                if (current.address != address) return@withLock
+                if (current.legacySnapshot !is LegacySnapshotReadResult.Present ||
+                    !current.legacyMigrationConfirmed
+                ) {
+                    return@withLock
                 }
-            } else if (writeResult is VaultCacheOperationResult.Failed) {
-                Log.w(TAG, "Legacy snapshot migration failed: ${writeResult.errorClassName}")
+                if (retryOnly) {
+                    if (current.cache !is VaultCacheReadResult.Loaded) return@withLock
+                    setVaultSyncBusy(true)
+                    try {
+                        when (val retirement = vaultSyncCoordinator.retireLegacySnapshot()) {
+                            LegacyRetirementResult.Retired,
+                            LegacyRetirementResult.Missing -> {
+                                if (epoch == vaultSyncEpoch) {
+                                    val state = _vaultSyncState.value
+                                    if (state.address == address) {
+                                        _vaultSyncState.value = state.copy(
+                                            legacySnapshot = LegacySnapshotReadResult.Missing,
+                                            legacyMigrationConfirmed = false
+                                        )
+                                    }
+                                }
+                            }
+                            is LegacyRetirementResult.Failed ->
+                                Log.w(
+                                    TAG,
+                                    "Legacy snapshot retirement retry failed: " +
+                                        retirement.errorClassName
+                                )
+                        }
+                    } finally {
+                        clearVaultSyncBusyIfCurrent(epoch)
+                    }
+                    return@withLock
+                }
+                if (current.cache !is VaultCacheReadResult.Missing) {
+                    showUserMessage("Local cache changed; review before migrating")
+                    return@withLock
+                }
+                if (current.decision != PasswordVaultSyncDecision.InitializeCacheAndRetireLegacy) {
+                    return@withLock
+                }
+                val data = lastKeyboardVault
+                val synced = current.keyboard as? KeyboardSyncState.Synced
+                if (data == null || data.address != address ||
+                    synced == null || !synced.hasVault || !synced.revisionSupported ||
+                    synced.revision == null || synced.revision != data.revision
+                ) {
+                    showUserMessage("Refresh the password vault before migrating the legacy snapshot")
+                    return@withLock
+                }
+                setVaultSyncBusy(true)
+                try {
+                    val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
+                        address = address,
+                        revision = data.revision,
+                        deviceName = data.deviceName,
+                        meta = data.meta,
+                        records = data.records,
+                        savedAt = vaultSyncCoordinator.currentTimestamp(),
+                        retireLegacySnapshot = true,
+                        expectedPrevious = ExpectedPreviousCache.Missing,
+                        allowRevisionDowngrade = false
+                    )
+                    when (writeResult) {
+                        is VaultCacheOperationResult.Saved -> {
+                            if (epoch != vaultSyncEpoch) return@withLock
+                            val state = _vaultSyncState.value
+                            if (state.address == address) {
+                                var next = PasswordVaultSyncStateReducer.onCacheUpdated(
+                                    state,
+                                    VaultCacheReadResult.Loaded(writeResult.entry)
+                                )
+                                if (!writeResult.legacyRetirementPending) {
+                                    next = next.copy(
+                                        legacySnapshot = LegacySnapshotReadResult.Missing,
+                                        legacyMigrationConfirmed = false
+                                    )
+                                } else {
+                                    showUserMessage(
+                                        "Local cache created, but the legacy snapshot could not " +
+                                            "be removed. Retry on next sync or confirmation."
+                                    )
+                                }
+                                _vaultSyncState.value = next
+                            }
+                        }
+                        is VaultCacheOperationResult.Rejected ->
+                            showUserMessage("Legacy migration did not write cache: ${writeResult.reason}")
+                        is VaultCacheOperationResult.Failed ->
+                            Log.w(TAG, "Legacy snapshot migration failed: ${writeResult.errorClassName}")
+                        VaultCacheOperationResult.NoLocalCache -> Unit
+                    }
+                } finally {
+                    clearVaultSyncBusyIfCurrent(epoch)
+                }
             }
         }
     }
 
     fun cancelLegacyMigration() {
+        if (_vaultSyncState.value.busy || _vaultSyncState.value.loading) return
         // Cancel leaves the legacy snapshot and cache untouched.
         _vaultSyncState.value = PasswordVaultSyncStateReducer.onLegacyMigrationCancelled(
             _vaultSyncState.value

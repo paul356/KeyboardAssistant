@@ -11,7 +11,7 @@ Changes are synced back to the keyboard over BLE.
 - View and edit key mappings across multiple layers
 - Manage macros
 - Persist layout changes to the keyboard via BLE GATT
-- Passwords tab for listing/exporting the encrypted vault, per-keyboard v3 local sync cache with revision/pending state, and managing records by name
+- Passwords tab for listing/reading the encrypted vault, explicit v3 backup export from a per-keyboard local sync cache with revision/pending state, and managing records by name
 
 ## Passwords tab: encrypted vault management and backup
 
@@ -31,10 +31,15 @@ supports it, manages records keyed by their plaintext name:
   single-in-flight ownership and timeouts as backup reads, and decodes it as an
   unsigned 64-bit little-endian integer. This is only valid for an initialized
   vault (same preconditions as kinds 0/1); an uninitialized vault uses the
-  no-vault path. Firmware that lacks kind 3, returns an error/unavailable, or
-  returns the wrong length is reported as unsupported and requires a firmware
-  update. The revision is never derived from `exported_at`, timestamps, file
-  metadata or cached guesses.
+  no-vault path. Only genuine protocol-unsupported results require a firmware
+  update: an app-level Unsupported response, an explicitly rejected kind-3
+  select write with GATT status `0x06` (`REQUEST_NOT_SUPPORTED`), a
+  missing/wrong-length payload, or a malformed/oversized bounded read. Timeouts
+  and other BLE errors — including authentication/encryption/bonding failures
+  (`0x05`/`0x85`/`0x86`), write-not-permitted (`0x03`), in-flight/start/drain
+  failures and all other transport failures — are treated as transient
+  not-synced/retryable errors, not as old firmware. The revision is never
+  derived from `exported_at`, timestamps, file metadata or cached guesses.
 - The name-list blob (kind 1) is a concatenation of `[name_len][name]` entries
   for every valid encrypted record in canonical ASCII-case-insensitive
   ascending order, with no count prefix and empty when there are no records;
@@ -44,8 +49,10 @@ supports it, manages records keyed by their plaintext name:
 - Management characteristics: `0xE104` (`PASSWORD_ADMIN_COMMAND`, write-only,
   encrypted; one frame per write) and `0xE105` (`PASSWORD_ADMIN_RESULT`,
   read-only, encrypted; 8-byte result). Management is optional and independent
-  of backup: firmware with only `0xE102`/`0xE101` still lists records and exports
-  backups, while management actions are disabled with an explanation.
+  of backup: firmware with only `0xE102`/`0xE101` still lists/reads records, but
+  explicit v3 export requires kind 3 and a per-keyboard local cache, and
+  management actions are disabled with an explanation. The App-private legacy
+  v2 snapshot is only a legacy migration source, not an export path.
 
 The page shows vault status (disconnected/scanning, loading, firmware unsupported,
 uninitialized, empty, records, busy/lockout/error) and Refresh, Add Password,
@@ -144,7 +151,9 @@ keyboard state (`A = K`, `pending = false`) and the legacy snapshot is retired
 (deleted). Cancel leaves the legacy snapshot untouched and no cache entry is
 created. Revision-capable firmware never writes a v2 legacy snapshot. Firmware
 without revision support may keep the old v2 snapshot behavior only when no
-per-keyboard v3 cache is active.
+per-keyboard v3 cache is active; transient BLE/revision errors do not qualify
+as revision-unsupported firmware and never trigger legacy v2 snapshot writes.
+The App-private legacy snapshot is not an explicit export path.
 
 ### Sync direction matrix and import gate
 
@@ -193,11 +202,13 @@ values only:
 
 The pure `ImportGate` exposes whether a downstream import UI may proceed. It is
 true only when connected, the vault read succeeded, revision is supported, a
-valid cache exists for the current address, `A == K`, no local change is
-pending, there is no unresolved conflict, and the App is not loading/busy. Every
-other state returns false with a reason (disconnected, not synced, unsupported
-firmware, pending, cache missing, version mismatch, conflict, keyboard no
-vault, legacy/corrupt cache, busy).
+valid cache exists for the current address (its stored address must match the
+current target), `A == K`, no local change is pending, there is no unresolved
+conflict, and the App is not loading/busy. Every other state returns false with
+a reason (disconnected, not synced, unsupported firmware, pending, cache
+missing, cache address mismatch, version mismatch, conflict, keyboard no
+vault, legacy/corrupt cache, busy). The production import path enforces this
+gate and refuses to mutate the cache when blocked.
 
 ### Backup export
 
@@ -210,7 +221,10 @@ including while local changes are pending; it does not increment `A`, does not
 clear pending and does not modify the cache. Export is unavailable with a clear
 message when no cache exists for the current address, the cache is unreadable,
 or the keyboard firmware's vault revision is unsupported. A legacy snapshot is
-never exported as the current revision. The exported UTF-8 JSON contains the
+never exported as the current revision; the App-private legacy v2 snapshot is
+not an explicit export path. Listing/reading still works on firmware without
+kind 3, but explicit v3 export requires kind-3 revision support and a local
+cache. The exported UTF-8 JSON contains the
 exact 84-byte vault metadata blob and each valid record's encrypted fields,
 Base64-encoded:
 
@@ -256,16 +270,33 @@ data (record count, `exported_at`, device, source revision — `null` for v2 —
 warnings and legacy flag) and never plaintext passwords. The JSON import UI flow
 and keyboard restore writeback are not part of this release.
 
+### Current limitations
+
+- This release is verified by JVM unit tests and compile checks only: no
+  device/emulator, Robolectric, runtime BLE or Compose UI verification was run.
+- Kind-3 revision support depends on the keyboard firmware protocol tracked by
+  keyboard issue #100, which is not yet merged in main; real-device revision
+  reads remain untested here.
+- The downstream JSON import UI flow and BLE keyboard restore writeback are not
+  implemented in this release. Restore is exposed only as a validated explicit
+  action; the UI control stays disabled/unavailable until that flow is wired.
+
 ### Firmware requirement
 
 The Passwords tab requires backup-aware firmware exposing `0xE101`/`0xE102`
-with the kind/name-list record protocol (kinds 0, 1 and 2). Per-keyboard sync
-cache comparisons, the import gate and v3 export additionally require kind 3
-to return the 8-byte unsigned little-endian vault revision; if kind 3 is
-missing or returns an error, unavailable status or wrong length, the UI shows a
-firmware-update-required message and disables cache sync/import/export while
-keeping the existing password list/read UI and any existing local cache intact.
-The revision is never inferred from timestamps or file metadata. Older firmware
+with the kind/name-list record protocol (kinds 0, 1 and 2); backup-only
+firmware can still list/read the vault. Per-keyboard sync cache comparisons, the
+import gate and explicit v3 export additionally require kind 3 to return the
+8-byte unsigned little-endian vault revision. If kind 3 is genuinely
+protocol-unsupported (app-level Unsupported, rejected kind-3 select with GATT
+`0x06`, missing/wrong-length payload, malformed/oversized bounded read), the UI
+shows a firmware-update-required message and disables cache sync/import/export
+while keeping the existing password list/read UI and any existing local cache
+intact. Timeouts, authentication/encryption/permission failures
+(`0x05`/`0x85`/`0x86`), write-not-permitted (`0x03`) and other BLE transport
+errors are shown as not synced/retryable instead; they never trigger the
+old-firmware legacy v2 snapshot fallback. The revision is never inferred from
+timestamps or file metadata. Older firmware
 is detected only by missing `E101`/`E102` characteristics or legacy
 record-shaped payloads (`PR`/`PM`), which map to firmware unsupported. Because
 the old index characteristic is never probed or used, detection is inherently
@@ -319,7 +350,7 @@ automatically.
 
 - Android device with Bluetooth LE support
 - A compatible BLE keyboard firmware
-- Backup-aware firmware for the Passwords tab; management-aware firmware for vault setup/add/edit/delete (optional)
+- Backup-aware firmware for the Passwords tab; kind-3 revision firmware for sync cache/import gate/v3 export; management-aware firmware for vault setup/add/edit/delete (optional)
 
 ## License
 

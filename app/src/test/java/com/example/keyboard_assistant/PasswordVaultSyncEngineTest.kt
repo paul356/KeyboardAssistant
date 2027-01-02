@@ -4,7 +4,6 @@ package com.example.keyboard_assistant
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,7 +44,8 @@ class PasswordVaultSyncEngineTest {
         keyboardRevision: ULong? = 5UL,
         cache: VaultCacheReadResult = loaded(entry(revision = 5UL)),
         loading: Boolean = false,
-        busy: Boolean = false
+        busy: Boolean = false,
+        expectedAddress: String? = addressA
     ): ImportGateInput = ImportGateInput(
         connected = connected,
         readSucceeded = readSucceeded,
@@ -54,8 +54,35 @@ class PasswordVaultSyncEngineTest {
         keyboardRevision = keyboardRevision,
         cache = cache,
         loading = loading,
-        busy = busy
+        busy = busy,
+        expectedAddress = expectedAddress
     )
+
+    @Test
+    fun revisionResultMapperNeverTreatsErrorAsUnsupportedFirmware() {
+        assertEquals(
+            KeyboardSyncState.initialized(42UL),
+            KeyboardSyncStateMapper.fromRevisionResult(VaultRevisionResult.Supported(42UL))
+        )
+        assertEquals(
+            KeyboardSyncState.revisionUnsupported(),
+            KeyboardSyncStateMapper.fromRevisionResult(VaultRevisionResult.Unsupported)
+        )
+        assertEquals(
+            KeyboardSyncState.NotSynced,
+            KeyboardSyncStateMapper.fromRevisionResult(VaultRevisionResult.Error("timeout"))
+        )
+        assertEquals(
+            KeyboardSyncState.NotSynced,
+            KeyboardSyncStateMapper.fromRevisionResult(VaultRevisionResult.Cancelled("cancelled"))
+        )
+        // Transient kind-3 errors are retryable, not firmware-unsupported.
+        val retryable = KeyboardSyncStateMapper.fromRevisionResult(
+            VaultRevisionResult.Error("GATT read failed (status=5)")
+        )
+        assertTrue(retryable !is KeyboardSyncState.FirmwareUnsupported)
+        assertEquals(KeyboardSyncState.NotSynced, retryable)
+    }
 
     @Test
     fun disconnectedNotSyncedAndUnsupportedFirmwarePreserveCache() {
@@ -455,6 +482,10 @@ class PasswordVaultSyncEngineTest {
             gateInput(cache = VaultCacheReadResult.Missing) to ImportGateReason.CACHE_MISSING,
             gateInput(cache = VaultCacheReadResult.Legacy("old")) to ImportGateReason.CACHE_LEGACY,
             gateInput(cache = VaultCacheReadResult.Corrupt("bad")) to ImportGateReason.CACHE_CORRUPT,
+            gateInput(cache = loaded(entry(address = addressB))) to
+                ImportGateReason.CACHE_ADDRESS_MISMATCH,
+            gateInput(cache = loaded(entry()), expectedAddress = null) to
+                ImportGateReason.CACHE_ADDRESS_MISMATCH,
             gateInput(cache = loaded(entry(revision = 5UL, pending = true))) to
                 ImportGateReason.PENDING_LOCAL_CHANGES,
             gateInput(cache = loaded(entry(revision = 4UL))) to ImportGateReason.VERSION_MISMATCH,
@@ -483,6 +514,24 @@ class PasswordVaultSyncEngineTest {
         assertEquals(
             ImportGateReason.CONFLICT,
             snapshot.copy(cache = loaded(entry(revision = 6UL))).importGate.reason
+        )
+        assertEquals(
+            ImportGateReason.CACHE_ADDRESS_MISMATCH,
+            snapshot.copy(cache = loaded(entry(address = addressB))).importGate.reason
+        )
+        assertEquals(
+            ImportGateReason.CACHE_ADDRESS_MISMATCH,
+            snapshot.copy(address = null).importGate.reason
+        )
+        // Direct gate check with cache address B vs expected address A.
+        assertFalse(
+            ImportGate.evaluate(gateInput(cache = loaded(entry(address = addressB)))).allowed
+        )
+        assertEquals(
+            ImportGateReason.CACHE_ADDRESS_MISMATCH,
+            ImportGate.evaluate(
+                gateInput(cache = loaded(entry(address = addressB)))
+            ).reason
         )
     }
 
@@ -622,6 +671,34 @@ class PasswordVaultSyncEngineTest {
         assertTrue(confirmedOfflineUi.title.contains("confirmed"))
         assertTrue(confirmedOfflineUi.showCancelLegacyMigration)
 
+        val pendingRetirement = cleanSnapshot.copy(
+            cache = loaded(entry(revision = 5UL)),
+            legacySnapshot = legacyPresent,
+            legacyMigrationConfirmed = true
+        )
+        val pendingUi = PasswordVaultSyncStatusFormatter.format(pendingRetirement)
+        assertEquals(PasswordVaultSyncDecision.CleanSynced(5UL), pendingRetirement.decision)
+        assertTrue(pendingUi.detail!!.contains("Legacy snapshot could not be removed"))
+        assertTrue(pendingUi.showConfirmLegacyMigration)
+
+        for (cache in listOf(
+            VaultCacheReadResult.Corrupt("bad"),
+            VaultCacheReadResult.Legacy("old")
+        )) {
+            val noVaultState = PasswordVaultSyncSnapshot(
+                address = addressA,
+                keyboard = KeyboardSyncState.noVault(),
+                cache = cache
+            )
+            val noVaultUi = PasswordVaultSyncStatusFormatter.format(noVaultState)
+            if (cache is VaultCacheReadResult.Corrupt) assertTrue(noVaultUi.isError)
+            assertFalse(noVaultUi.showUseKeyboardVersion)
+            assertTrue(noVaultUi.detail!!.contains("Set up or update the vault on the keyboard"))
+            val rejected = PasswordVaultSyncResolver.useKeyboardVersion(noVaultState.engineInput)
+            assertTrue(rejected is VaultSyncResolution.Rejected)
+            assertTrue((rejected as VaultSyncResolution.Rejected).reason.contains("no password vault"))
+        }
+
         val promptRestore = PasswordVaultSyncSnapshot(
             address = addressA,
             keyboard = KeyboardSyncState.noVault(),
@@ -673,14 +750,16 @@ class PasswordVaultSyncEngineTest {
         assertFalse(loadedState.loading)
         assertEquals(cleanSnapshot.address, loadedState.address)
 
-        val unsupportedState = PasswordVaultSyncStateReducer.onFirmwareUnsupported(cleanSnapshot)
-        assertEquals(KeyboardSyncState.FirmwareUnsupported, unsupportedState.keyboard)
-        assertEquals(cleanSnapshot.cache, unsupportedState.cache)
-        assertFalse(unsupportedState.importGate.allowed)
         val notSynced = PasswordVaultSyncStateReducer.onNotSynced(cleanSnapshot)
         assertEquals(KeyboardSyncState.NotSynced, notSynced.keyboard)
         val busy = PasswordVaultSyncStateReducer.onBusy(cleanSnapshot, true)
         assertTrue(busy.busy)
+        assertEquals(ImportGateReason.BUSY, busy.importGate.reason)
+        assertEquals(ExportGateReason.BUSY, busy.exportGate.reason)
+        val loading = PasswordVaultSyncStateReducer.onLoading(cleanSnapshot)
+        assertTrue(loading.loading)
+        assertEquals(ImportGateReason.BUSY, loading.importGate.reason)
+        assertEquals(ExportGateReason.BUSY, loading.exportGate.reason)
         val exporting = PasswordVaultSyncStateReducer.onExporting(cleanSnapshot, true)
         assertTrue(exporting.exporting)
     }

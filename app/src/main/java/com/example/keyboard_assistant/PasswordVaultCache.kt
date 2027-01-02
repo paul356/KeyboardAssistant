@@ -375,6 +375,8 @@ class PasswordVaultCacheStore(
                     VaultCacheReadResult.Missing
                 } else if (!file.isFile) {
                     VaultCacheReadResult.Corrupt("Cache entry is not a regular file")
+                } else if (file.length() > PasswordBackupJson.MAX_JSON_BYTES) {
+                    VaultCacheReadResult.Corrupt("Cache entry is too large")
                 } else {
                     val text = file.readText(Charsets.UTF_8)
                     VaultCacheReadResult.Loaded(VaultCacheEnvelopeJson.decode(text, normalized))

@@ -13,6 +13,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.util.Base64
 
@@ -361,6 +362,29 @@ class PasswordVaultCacheTest {
 
         legacyStore.snapshotFile.writeText("corrupt legacy")
         assertTrue(LegacyVaultSnapshotReader.read(legacyStore) is LegacySnapshotReadResult.Corrupt)
+    }
+
+    @Test
+    fun oversizedCacheAndLegacyFilesAreRejectedBeforeReadText() {
+        val root = newRoot()
+        val cacheStore = PasswordVaultCacheStore(root)
+        val oversized = PasswordBackupJson.MAX_JSON_BYTES + 1L
+        val cacheFile = cacheStore.entryFile(addressA)
+        cacheFile.parentFile?.mkdirs()
+        RandomAccessFile(cacheFile, "rw").use { it.setLength(oversized) }
+        val cacheRead = cacheStore.read(addressA)
+        assertTrue(cacheRead is VaultCacheReadResult.Corrupt)
+        assertEquals("Cache entry is too large", (cacheRead as VaultCacheReadResult.Corrupt).reason)
+
+        val legacyStore = PasswordBackupLocalStore(root)
+        val legacyFile = legacyStore.snapshotFile
+        legacyFile.parentFile?.mkdirs()
+        RandomAccessFile(legacyFile, "rw").use { it.setLength(oversized) }
+        val legacyRead = legacyStore.read()
+        assertTrue(legacyRead is LocalBackupReadResult.Corrupt)
+        assertEquals("Snapshot is too large", (legacyRead as LocalBackupReadResult.Corrupt).reason)
+        val legacyPreview = LegacyVaultSnapshotReader.read(legacyStore)
+        assertTrue(legacyPreview is LegacySnapshotReadResult.Corrupt)
     }
 
     private class FailingOps(

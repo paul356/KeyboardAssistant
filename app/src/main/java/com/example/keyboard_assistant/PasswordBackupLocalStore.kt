@@ -151,6 +151,11 @@ object LocalBackupEnvelopeJson {
     }
 
     fun decode(json: String): LocalVaultBackup {
+        if (json.length > PasswordBackupJson.MAX_JSON_BYTES ||
+            json.toByteArray(Charsets.UTF_8).size > PasswordBackupJson.MAX_JSON_BYTES
+        ) {
+            invalid()
+        }
         val root = BackupJsonParser(json).parse()
         val obj = root as? BackupJsonValue.JsonObject ?: invalid()
         val schema = obj.requiredLong("local_snapshot_schema")
@@ -509,6 +514,8 @@ class PasswordBackupLocalStore(
                 LocalBackupReadResult.Missing
             } else if (!target.isFile) {
                 LocalBackupReadResult.Corrupt("Snapshot is not a regular file")
+            } else if (target.length() > PasswordBackupJson.MAX_JSON_BYTES) {
+                LocalBackupReadResult.Corrupt("Snapshot is too large")
             } else {
                 val text = target.readText(Charsets.UTF_8)
                 LocalBackupReadResult.Loaded(LocalBackupEnvelopeJson.decode(text))

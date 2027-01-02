@@ -110,15 +110,19 @@ fun PasswordsScreen(
 
     var dialog by remember { mutableStateOf<PasswordDialog?>(null) }
 
-    val canManage = PasswordManagementGating.canManage(state, managementState, adminSupported)
-    val canSetup = PasswordManagementGating.canSetup(state, managementState, adminSupported)
-    val canRefresh = PasswordManagementGating.canRefresh(state, managementState)
+    val syncUnavailable = vaultSyncState.busy || vaultSyncState.loading
+    val canManage = PasswordManagementGating.canManage(state, managementState, adminSupported) &&
+        !syncUnavailable
+    val canSetup = PasswordManagementGating.canSetup(state, managementState, adminSupported) &&
+        !syncUnavailable
+    val canRefresh = PasswordManagementGating.canRefresh(state, managementState) &&
+        !syncUnavailable
     val exportGate = PasswordVaultExportGate.evaluate(
         ExportGateInput(
             cache = vaultSyncState.cache,
             firmwareUnsupported = vaultSyncState.firmwareUnsupported,
-            busy = managementState.busy,
-            exporting = isExporting
+            busy = managementState.busy || syncUnavailable,
+            exporting = isExporting || vaultSyncState.exporting
         )
     )
     val canExport = exportGate.allowed
@@ -204,7 +208,8 @@ fun PasswordsScreen(
         ) {
             Text(
                 text = "This firmware exposes encrypted backup only. Vault management " +
-                    "(setup/add/edit/delete) is not supported; listing and backup export still work.",
+                    "(setup/add/edit/delete) is not supported; listing still works. Explicit v3 " +
+                    "export requires kind-3 revision support and a local cache.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -392,6 +397,7 @@ private fun VaultSyncStatusArea(
     onRestoreKeyboardFromLocal: () -> Unit
 ) {
     val ui = PasswordVaultSyncStatusFormatter.format(snapshot)
+    val actionsEnabled = !snapshot.busy && !snapshot.loading
     val detailColor = if (ui.isError) {
         MaterialTheme.colorScheme.error
     } else {
@@ -421,6 +427,7 @@ private fun VaultSyncStatusArea(
             if (ui.showUseKeyboardVersion) {
                 OutlinedButton(
                     onClick = onUseKeyboardVersion,
+                    enabled = actionsEnabled,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Use keyboard version")
@@ -429,7 +436,7 @@ private fun VaultSyncStatusArea(
             if (ui.showRestoreFromLocal) {
                 OutlinedButton(
                     onClick = onRestoreKeyboardFromLocal,
-                    enabled = ui.restoreEnabled,
+                    enabled = ui.restoreEnabled && actionsEnabled,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Restore keyboard from local cache")
@@ -450,6 +457,7 @@ private fun VaultSyncStatusArea(
                     if (ui.showConfirmLegacyMigration) {
                         Button(
                             onClick = onConfirmLegacyMigration,
+                            enabled = actionsEnabled,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Confirm migration")
@@ -458,6 +466,7 @@ private fun VaultSyncStatusArea(
                     if (ui.showCancelLegacyMigration) {
                         OutlinedButton(
                             onClick = onCancelLegacyMigration,
+                            enabled = actionsEnabled,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Cancel")

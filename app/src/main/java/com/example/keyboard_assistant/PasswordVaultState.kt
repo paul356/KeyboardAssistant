@@ -74,7 +74,4 @@ object PasswordVaultStateReducer {
         }
     }
 
-    fun canExport(state: PasswordsUiState): Boolean {
-        return state is PasswordsUiState.Empty || state is PasswordsUiState.Records
-    }
 }

@@ -46,6 +46,20 @@ sealed interface SyncLegacySnapshotState {
     data class Present(val confirmed: Boolean = false) : SyncLegacySnapshotState
 }
 
+/** Maps keyboard revision read outcomes to the pure sync matrix state. */
+object KeyboardSyncStateMapper {
+    fun fromRevisionResult(result: VaultRevisionResult): KeyboardSyncState {
+        return when (result) {
+            is VaultRevisionResult.Supported ->
+                KeyboardSyncState.initialized(result.revision)
+            VaultRevisionResult.Unsupported ->
+                KeyboardSyncState.revisionUnsupported()
+            is VaultRevisionResult.Error -> KeyboardSyncState.NotSynced
+            is VaultRevisionResult.Cancelled -> KeyboardSyncState.NotSynced
+        }
+    }
+}
+
 data class PasswordVaultSyncInput(
     val keyboard: KeyboardSyncState,
     val cache: VaultCacheReadResult,
@@ -158,7 +172,12 @@ object PasswordVaultSyncResolver {
         val decision = PasswordVaultSyncEngine.evaluate(input)
         val synced = input.keyboard as? KeyboardSyncState.Synced
             ?: return VaultSyncResolution.Rejected("Keyboard is not synced")
-        if (!synced.hasVault || !synced.revisionSupported || synced.revision == null) {
+        if (!synced.hasVault) {
+            return VaultSyncResolution.Rejected(
+                "Keyboard has no password vault; set up or update the vault on the keyboard, then refresh"
+            )
+        }
+        if (!synced.revisionSupported || synced.revision == null) {
             return VaultSyncResolution.Rejected("Keyboard vault revision is unavailable")
         }
         return when (decision) {
@@ -216,6 +235,7 @@ enum class ImportGateReason {
     CACHE_MISSING,
     CACHE_CORRUPT,
     CACHE_LEGACY,
+    CACHE_ADDRESS_MISMATCH,
     PENDING_LOCAL_CHANGES,
     VERSION_MISMATCH,
     CONFLICT
@@ -240,7 +260,8 @@ data class ImportGateInput(
     val keyboardRevision: ULong?,
     val cache: VaultCacheReadResult,
     val loading: Boolean = false,
-    val busy: Boolean = false
+    val busy: Boolean = false,
+    val expectedAddress: String? = null
 )
 
 /**
@@ -268,7 +289,10 @@ object ImportGate {
                 ImportGateResult.blocked(ImportGateReason.CACHE_CORRUPT)
             is VaultCacheReadResult.Loaded -> {
                 val entry = cache.entry
+                val expectedAddress = VaultCacheAddress.normalize(input.expectedAddress)
                 when {
+                    expectedAddress == null || entry.address != expectedAddress ->
+                        ImportGateResult.blocked(ImportGateReason.CACHE_ADDRESS_MISMATCH)
                     entry.localChangePending ->
                         ImportGateResult.blocked(ImportGateReason.PENDING_LOCAL_CHANGES)
                     entry.localRevision < keyboardRevision ->
@@ -390,7 +414,8 @@ data class PasswordVaultSyncSnapshot(
                     keyboardRevision = synced?.revision,
                     cache = cache,
                     loading = loading,
-                    busy = busy
+                    busy = busy,
+                    expectedAddress = address
                 )
             )
         }
@@ -400,7 +425,7 @@ data class PasswordVaultSyncSnapshot(
             ExportGateInput(
                 cache = cache,
                 firmwareUnsupported = firmwareUnsupported,
-                busy = busy,
+                busy = busy || loading,
                 exporting = exporting
             )
         )
@@ -443,14 +468,6 @@ object PasswordVaultSyncStateReducer {
         )
     }
 
-    fun onFirmwareUnsupported(current: PasswordVaultSyncSnapshot): PasswordVaultSyncSnapshot {
-        return current.copy(
-            keyboard = KeyboardSyncState.FirmwareUnsupported,
-            loading = false,
-            busy = false
-        )
-    }
-
     fun onKeyboardSynced(
         current: PasswordVaultSyncSnapshot,
         keyboard: KeyboardSyncState,
@@ -475,13 +492,6 @@ object PasswordVaultSyncStateReducer {
         cache: VaultCacheReadResult
     ): PasswordVaultSyncSnapshot {
         return current.copy(cache = cache, loading = false)
-    }
-
-    fun onLegacySnapshotLoaded(
-        current: PasswordVaultSyncSnapshot,
-        legacySnapshot: LegacySnapshotReadResult
-    ): PasswordVaultSyncSnapshot {
-        return current.copy(legacySnapshot = legacySnapshot, loading = false)
     }
 
     fun onLegacyMigrationConfirmed(
@@ -535,7 +545,15 @@ object PasswordVaultSyncStatusFormatter {
         val version = entry?.localRevision
         val pending = entry?.localChangePending == true
         val pendingSuffix = if (pending) PENDING else null
-        val syncedRevision = (snapshot.keyboard as? KeyboardSyncState.Synced)?.revision
+        val synced = snapshot.keyboard as? KeyboardSyncState.Synced
+        val syncedRevision = synced?.revision
+        val canUseKeyboardVersion = synced != null &&
+            synced.hasVault &&
+            synced.revisionSupported &&
+            synced.revision != null
+        val keyboardNoVault = synced != null && !synced.hasVault
+        val legacyRetirementPending =
+            entry != null && legacy != null && snapshot.legacyMigrationConfirmed
 
         fun baseTitle(text: String): String {
             return if (version != null) "Local cache version $version · $text" else text
@@ -545,6 +563,12 @@ object PasswordVaultSyncStatusFormatter {
             if (legacy == null || entry != null) return null
             return "Legacy snapshot present (unknown revision): ${legacy.recordCount} records, " +
                 "exported ${legacy.exportedAt}, device ${legacy.deviceName}."
+        }
+
+        fun legacyRetirementNote(): String? {
+            if (!legacyRetirementPending) return null
+            return "Legacy snapshot could not be removed; it is kept until a later sync or " +
+                "confirmation succeeds."
         }
 
         if (snapshot.legacyMigrationConfirmed && entry == null &&
@@ -569,7 +593,8 @@ object PasswordVaultSyncStatusFormatter {
                 detail = listOfNotNull(
                     pendingSuffix,
                     "Connect and refresh to compare the keyboard vault revision.",
-                    legacyNote()
+                    legacyNote(),
+                    legacyRetirementNote()
                 ).joinToString(" ").ifBlank { null },
                 showUseKeyboardVersion = false
             )
@@ -579,7 +604,8 @@ object PasswordVaultSyncStatusFormatter {
                 detail = listOfNotNull(
                     pendingSuffix,
                     "Refresh the vault while connected to compare versions.",
-                    legacyNote()
+                    legacyNote(),
+                    legacyRetirementNote()
                 ).joinToString(" ").ifBlank { null },
             )
 
@@ -602,18 +628,31 @@ object PasswordVaultSyncStatusFormatter {
 
             PasswordVaultSyncDecision.CorruptCache -> PasswordVaultSyncStatusUi(
                 title = "Local cache is unreadable",
-                detail = "The local cache entry for this keyboard is corrupt. Sync from the " +
-                    "keyboard and explicitly choose Use keyboard version to replace it.",
+                detail = if (keyboardNoVault) {
+                    "The local cache entry for this keyboard is corrupt. The keyboard has no " +
+                        "password vault; Set up or update the vault on the keyboard, then " +
+                        "refresh. The local cache is kept unchanged."
+                } else {
+                    "The local cache entry for this keyboard is corrupt. Sync from the " +
+                        "keyboard and explicitly choose Use keyboard version to replace it."
+                },
                 isError = true,
-                showUseKeyboardVersion = syncedRevision != null,
+                showUseKeyboardVersion = canUseKeyboardVersion
             )
 
             PasswordVaultSyncDecision.LegacyCacheRequiresChoice -> PasswordVaultSyncStatusUi(
                 title = "Legacy local cache without revision",
-                detail = "The local cache has no revision and is not attached to a keyboard " +
-                    "version. Sync from the keyboard and explicitly choose Use keyboard version " +
-                    "to replace it; it is never overwritten automatically.",
-                showUseKeyboardVersion = syncedRevision != null,
+                detail = if (keyboardNoVault) {
+                    "The local cache has no revision and is not attached to a keyboard " +
+                        "version. The keyboard has no password vault; Set up or update the " +
+                        "vault on the keyboard, then refresh. The local cache is kept " +
+                        "unchanged and is never overwritten automatically."
+                } else {
+                    "The local cache has no revision and is not attached to a keyboard " +
+                        "version. Sync from the keyboard and explicitly choose Use keyboard " +
+                        "version to replace it; it is never overwritten automatically."
+                },
+                showUseKeyboardVersion = canUseKeyboardVersion
             )
 
             PasswordVaultSyncDecision.LegacySnapshotConfirmationRequired -> {
@@ -658,32 +697,44 @@ object PasswordVaultSyncStatusFormatter {
 
             is PasswordVaultSyncDecision.CleanSynced -> PasswordVaultSyncStatusUi(
                 title = "Local cache version ${decision.revision} · synced with keyboard",
-                detail = "The local cache matches the keyboard vault revision."
+                detail = listOfNotNull(
+                    "The local cache matches the keyboard vault revision.",
+                    legacyRetirementNote()
+                ).joinToString(" "),
+                showConfirmLegacyMigration = legacyRetirementPending
             )
 
             is PasswordVaultSyncDecision.ConflictEqualPending -> PasswordVaultSyncStatusUi(
                 title = "Local cache version ${decision.revision} · conflict",
-                detail = "$PENDING. The local cache and keyboard are both at version " +
-                    "${decision.revision}. Choose Use keyboard version to adopt the keyboard " +
-                    "copy; restoring equal revisions is not supported.",
+                detail = listOfNotNull(
+                    "$PENDING. The local cache and keyboard are both at version " +
+                        "${decision.revision}. Choose Use keyboard version to adopt the " +
+                        "keyboard copy; restoring equal revisions is not supported.",
+                    legacyRetirementNote()
+                ).joinToString(" "),
                 isError = true,
-                showUseKeyboardVersion = true,
+                showUseKeyboardVersion = canUseKeyboardVersion,
                 showRestoreFromLocal = true,
                 restoreEnabled = false,
                 restoreExplanation = "Local restore requires a local revision newer than the " +
-                    "keyboard; equal revisions cannot be pushed."
+                    "keyboard; equal revisions cannot be pushed.",
+                showConfirmLegacyMigration = legacyRetirementPending
             )
 
             is PasswordVaultSyncDecision.ConflictLocalNewer -> PasswordVaultSyncStatusUi(
                 title = "Local cache version ${decision.localRevision} is newer than " +
                     "keyboard version ${decision.keyboardRevision}",
-                detail = "$PENDING. Choose Use keyboard version to replace the local cache, " +
-                    "or restore the keyboard from the local cache with explicit confirmation. " +
-                    "Nothing is pushed or overwritten automatically.",
+                detail = listOfNotNull(
+                    "$PENDING. Choose Use keyboard version to replace the local cache, " +
+                        "or restore the keyboard from the local cache with explicit " +
+                        "confirmation. Nothing is pushed or overwritten automatically.",
+                    legacyRetirementNote()
+                ).joinToString(" "),
                 isError = true,
-                showUseKeyboardVersion = true,
+                showUseKeyboardVersion = canUseKeyboardVersion,
                 showRestoreFromLocal = true,
                 restoreEnabled = snapshot.restorePortAvailable,
+                showConfirmLegacyMigration = legacyRetirementPending,
                 restoreExplanation = if (snapshot.restorePortAvailable) {
                     "Explicit confirmation is required before writing the local cache to the keyboard."
                 } else {

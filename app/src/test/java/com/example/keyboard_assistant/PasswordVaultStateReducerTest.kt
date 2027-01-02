@@ -4,7 +4,6 @@ package com.example.keyboard_assistant
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PasswordVaultStateReducerTest {
@@ -23,7 +22,6 @@ class PasswordVaultStateReducerTest {
             val state = PasswordVaultStateReducer.onConnectionState(initial, phase, "status-$phase")
             assertEquals(PasswordsUiState.Disconnected("status-$phase"), state)
             assertFalse(PasswordVaultStateReducer.canRefresh(state))
-            assertFalse(PasswordVaultStateReducer.canExport(state))
         }
     }
 
@@ -91,27 +89,20 @@ class PasswordVaultStateReducerTest {
     }
 
     @Test
-    fun refreshAndExportGating() {
+    fun refreshGating() {
         val states = listOf(
-            PasswordsUiState.Disconnected("Disconnected") to Pair(false, false),
-            PasswordsUiState.Idle to Pair(true, false),
-            PasswordsUiState.Loading to Pair(false, false),
-            PasswordsUiState.Unsupported to Pair(false, false),
-            PasswordsUiState.Uninitialized to Pair(true, false),
-            PasswordsUiState.Empty(meta) to Pair(true, true),
-            PasswordsUiState.Records(meta, listOf(buildValidRecord()), corruptNames = emptyList()) to Pair(true, true),
-            PasswordsUiState.Error("failed") to Pair(true, false)
+            PasswordsUiState.Disconnected("Disconnected") to false,
+            PasswordsUiState.Idle to true,
+            PasswordsUiState.Loading to false,
+            PasswordsUiState.Unsupported to false,
+            PasswordsUiState.Uninitialized to true,
+            PasswordsUiState.Empty(meta) to true,
+            PasswordsUiState.Records(meta, listOf(buildValidRecord()), corruptNames = emptyList()) to true,
+            PasswordsUiState.Error("failed") to true
         )
         for ((state, expected) in states) {
-            assertEquals("refresh $state", expected.first, PasswordVaultStateReducer.canRefresh(state))
-            assertEquals("export $state", expected.second, PasswordVaultStateReducer.canExport(state))
+            assertEquals("refresh $state", expected, PasswordVaultStateReducer.canRefresh(state))
         }
-        // Corrupt name list alone does not block export when metadata is valid.
-        assertTrue(
-            PasswordVaultStateReducer.canExport(
-                PasswordsUiState.Records(meta, emptyList(), corruptNames = listOf("a", "b", "c", "d"))
-            )
-        )
     }
 
     @Test

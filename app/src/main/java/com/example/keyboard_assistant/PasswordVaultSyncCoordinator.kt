@@ -21,13 +21,48 @@ data class VaultSyncDiskSnapshot(
 )
 
 sealed interface VaultCacheOperationResult {
-    data class Saved(val entry: VaultCacheEntry) : VaultCacheOperationResult
+    data class Saved(
+        val entry: VaultCacheEntry,
+        val legacyRetirementPending: Boolean = false,
+        val legacyRetirementErrorClassName: String? = null
+    ) : VaultCacheOperationResult
     data object NoLocalCache : VaultCacheOperationResult
     data class Rejected(val reason: String) : VaultCacheOperationResult
     data class Failed(
         val errorClassName: String,
         val previous: VaultCacheEntry?
     ) : VaultCacheOperationResult
+}
+
+sealed interface ExpectedPreviousCache {
+    data object Unchecked : ExpectedPreviousCache
+    data object Missing : ExpectedPreviousCache
+    data object Legacy : ExpectedPreviousCache
+    data object Corrupt : ExpectedPreviousCache
+    data class Loaded(
+        val address: String,
+        val localRevision: ULong,
+        val localChangePending: Boolean
+    ) : ExpectedPreviousCache
+}
+
+fun VaultCacheReadResult.toExpectedPreviousCache(): ExpectedPreviousCache {
+    return when (this) {
+        VaultCacheReadResult.Missing -> ExpectedPreviousCache.Missing
+        is VaultCacheReadResult.Legacy -> ExpectedPreviousCache.Legacy
+        is VaultCacheReadResult.Corrupt -> ExpectedPreviousCache.Corrupt
+        is VaultCacheReadResult.Loaded -> ExpectedPreviousCache.Loaded(
+            address = entry.address,
+            localRevision = entry.localRevision,
+            localChangePending = entry.localChangePending
+        )
+    }
+}
+
+sealed interface LegacyRetirementResult {
+    data object Retired : LegacyRetirementResult
+    data object Missing : LegacyRetirementResult
+    data class Failed(val errorClassName: String) : LegacyRetirementResult
 }
 
 sealed interface VaultBackupExportResult {
@@ -69,28 +104,6 @@ class PasswordVaultSyncCoordinator(
         }
     }
 
-    suspend fun loadCache(
-        address: String?,
-        dispatcher: CoroutineDispatcher = Dispatchers.IO
-    ): VaultCacheReadResult {
-        val normalized = VaultCacheAddress.normalize(address)
-        return withContext(dispatcher) {
-            if (normalized == null) {
-                VaultCacheReadResult.Missing
-            } else {
-                cacheStore.read(normalized)
-            }
-        }
-    }
-
-    suspend fun loadLegacySnapshot(
-        dispatcher: CoroutineDispatcher = Dispatchers.IO
-    ): LegacySnapshotReadResult {
-        return withContext(dispatcher) {
-            LegacyVaultSnapshotReader.read(legacyStore)
-        }
-    }
-
     /**
      * Initializes or replaces the address cache from a keyboard download
      * (A=K, pending=false). When [retireLegacySnapshot] is true the legacy
@@ -104,6 +117,8 @@ class PasswordVaultSyncCoordinator(
         records: List<VaultRecord>,
         savedAt: String = currentTimestamp(),
         retireLegacySnapshot: Boolean = false,
+        expectedPrevious: ExpectedPreviousCache = ExpectedPreviousCache.Unchecked,
+        allowRevisionDowngrade: Boolean = false,
         dispatcher: CoroutineDispatcher = Dispatchers.IO
     ): VaultCacheOperationResult {
         val normalized = VaultCacheAddress.normalize(address)
@@ -122,13 +137,37 @@ class PasswordVaultSyncCoordinator(
                 } catch (e: IllegalArgumentException) {
                     return@withLock VaultCacheOperationResult.Rejected("Invalid vault data")
                 }
-                val previous = (cacheStore.read(normalized) as? VaultCacheReadResult.Loaded)?.entry
+                val actual = cacheStore.read(normalized)
+                validateExpectedPrevious(normalized, expectedPrevious, actual)?.let {
+                    return@withLock VaultCacheOperationResult.Rejected(it)
+                }
+                val previous = (actual as? VaultCacheReadResult.Loaded)?.entry
+                if (!allowRevisionDowngrade && previous != null &&
+                    revision < previous.localRevision
+                ) {
+                    return@withLock VaultCacheOperationResult.Rejected(
+                        "Refusing to overwrite newer local cache revision"
+                    )
+                }
                 try {
                     cacheStore.write(entry)
+                    var retirementPending = false
+                    var retirementError: String? = null
                     if (retireLegacySnapshot) {
-                        legacyStore.delete()
+                        when (val retirement = retireLegacyLocked()) {
+                            LegacyRetirementResult.Retired,
+                            LegacyRetirementResult.Missing -> Unit
+                            is LegacyRetirementResult.Failed -> {
+                                retirementPending = true
+                                retirementError = retirement.errorClassName
+                            }
+                        }
                     }
-                    VaultCacheOperationResult.Saved(entry)
+                    VaultCacheOperationResult.Saved(
+                        entry = entry,
+                        legacyRetirementPending = retirementPending,
+                        legacyRetirementErrorClassName = retirementError
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -136,6 +175,69 @@ class PasswordVaultSyncCoordinator(
                         errorClassName = e.javaClass.simpleName,
                         previous = previous
                     )
+                }
+            }
+        }
+    }
+
+    /**
+     * Retries removing the legacy single snapshot after a previously confirmed
+     * migration whose cache write succeeded but snapshot deletion failed.
+     */
+    suspend fun retireLegacySnapshot(
+        dispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): LegacyRetirementResult {
+        return withContext(dispatcher) {
+            writeMutex.withLock {
+                retireLegacyLocked()
+            }
+        }
+    }
+
+    private fun retireLegacyLocked(): LegacyRetirementResult {
+        return try {
+            if (legacyStore.delete()) {
+                LegacyRetirementResult.Retired
+            } else if (legacyStore.read() is LocalBackupReadResult.Missing) {
+                LegacyRetirementResult.Missing
+            } else {
+                LegacyRetirementResult.Failed("DeleteReturnedFalse")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LegacyRetirementResult.Failed(e.javaClass.simpleName)
+        }
+    }
+
+    private fun validateExpectedPrevious(
+        targetAddress: String,
+        expected: ExpectedPreviousCache,
+        actual: VaultCacheReadResult
+    ): String? {
+        return when (expected) {
+            ExpectedPreviousCache.Unchecked -> null
+            ExpectedPreviousCache.Missing ->
+                if (actual is VaultCacheReadResult.Missing) null
+                else "Local cache changed since it was read"
+            ExpectedPreviousCache.Legacy ->
+                if (actual is VaultCacheReadResult.Legacy) null
+                else "Local cache changed since it was read"
+            ExpectedPreviousCache.Corrupt ->
+                if (actual is VaultCacheReadResult.Corrupt) null
+                else "Local cache changed since it was read"
+            is ExpectedPreviousCache.Loaded -> {
+                val expectedAddress = VaultCacheAddress.normalize(expected.address)
+                when {
+                    expectedAddress == null || expectedAddress != targetAddress ->
+                        "Cache address mismatch"
+                    actual !is VaultCacheReadResult.Loaded ->
+                        "Local cache changed since it was read"
+                    actual.entry.address != expectedAddress ||
+                        actual.entry.localRevision != expected.localRevision ||
+                        actual.entry.localChangePending != expected.localChangePending ->
+                        "Local cache changed since it was read"
+                    else -> null
                 }
             }
         }
@@ -163,15 +265,33 @@ class PasswordVaultSyncCoordinator(
     suspend fun importBackup(
         address: String,
         backup: ParsedPasswordBackup,
+        gate: ImportGateResult,
         savedAt: String = currentTimestamp(),
+        expectedPrevious: ExpectedPreviousCache = ExpectedPreviousCache.Unchecked,
         dispatcher: CoroutineDispatcher = Dispatchers.IO
     ): VaultCacheOperationResult {
         val normalized = VaultCacheAddress.normalize(address)
             ?: return VaultCacheOperationResult.Rejected("Invalid BLE address")
         return withContext(dispatcher) {
             writeMutex.withLock {
-                val previous = when (val read = cacheStore.read(normalized)) {
-                    is VaultCacheReadResult.Loaded -> read.entry
+                if (!gate.allowed) {
+                    return@withLock VaultCacheOperationResult.Rejected(
+                        "Import gate blocked: ${gate.reason.name}"
+                    )
+                }
+                val actual = cacheStore.read(normalized)
+                validateExpectedPrevious(normalized, expectedPrevious, actual)?.let {
+                    return@withLock VaultCacheOperationResult.Rejected(it)
+                }
+                val previous = when (actual) {
+                    is VaultCacheReadResult.Loaded -> {
+                        if (actual.entry.address != normalized) {
+                            return@withLock VaultCacheOperationResult.Rejected(
+                                "Cache address mismatch"
+                            )
+                        }
+                        actual.entry
+                    }
                     VaultCacheReadResult.Missing -> return@withLock VaultCacheOperationResult.NoLocalCache
                     is VaultCacheReadResult.Legacy ->
                         return@withLock VaultCacheOperationResult.Rejected("Legacy local cache")
@@ -247,13 +367,15 @@ class PasswordVaultSyncCoordinator(
         val result = buildExportPayload(address, exportedAt, dispatcher)
         if (result !is VaultBackupExportResult.Exported) return result
         val targetPort = port ?: return VaultBackupExportResult.Failed("NoExportPort")
-        return try {
-            targetPort.export(result.payload, fileName)
-            result
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            VaultBackupExportResult.Failed(e.javaClass.simpleName)
+        return withContext(dispatcher) {
+            try {
+                targetPort.export(result.payload, fileName)
+                result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                VaultBackupExportResult.Failed(e.javaClass.simpleName)
+            }
         }
     }
 

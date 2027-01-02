@@ -3,6 +3,7 @@
 package com.example.keyboard_assistant
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -20,6 +21,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.Base64
+import java.util.concurrent.Executors
 
 class PasswordVaultSyncCoordinatorTest {
 
@@ -229,7 +231,11 @@ class PasswordVaultSyncCoordinatorTest {
 
         val v3Rev5 = parsedV3(5UL, device = "JSON Five")
         val applied5 = coordinator.importBackup(
-            addressA, v3Rev5, "2026-12-26T13:14:16Z", Dispatchers.Unconfined
+            address = addressA,
+            backup = v3Rev5,
+            gate = ImportGateResult.allowed(),
+            savedAt = "2026-12-26T13:14:16Z",
+            dispatcher = Dispatchers.Unconfined
         )
         assertTrue(applied5 is VaultCacheOperationResult.Saved)
         val entry5 = (applied5 as VaultCacheOperationResult.Saved).entry
@@ -242,7 +248,11 @@ class PasswordVaultSyncCoordinatorTest {
 
         val v3Rev20 = parsedV3(20UL, device = "JSON Twenty")
         val applied20 = coordinator.importBackup(
-            addressB, v3Rev20, "2026-12-26T13:14:16Z", Dispatchers.Unconfined
+            address = addressB,
+            backup = v3Rev20,
+            gate = ImportGateResult.allowed(),
+            savedAt = "2026-12-26T13:14:16Z",
+            dispatcher = Dispatchers.Unconfined
         )
         assertEquals(
             11UL,
@@ -253,7 +263,11 @@ class PasswordVaultSyncCoordinatorTest {
         val legacyV2 = parsedV2()
         assertNull(legacyV2.sourceRevision)
         val legacyApplied = coordinator.importBackup(
-            addressA, legacyV2, "2026-12-26T13:14:17Z", Dispatchers.Unconfined
+            address = addressA,
+            backup = legacyV2,
+            gate = ImportGateResult.allowed(),
+            savedAt = "2026-12-26T13:14:17Z",
+            dispatcher = Dispatchers.Unconfined
         )
         val entry12 = (legacyApplied as VaultCacheOperationResult.Saved).entry
         assertEquals(12UL, entry12.localRevision)
@@ -283,7 +297,11 @@ class PasswordVaultSyncCoordinatorTest {
 
         // No candidate cache -> no fallback creation.
         val missingImport = coordinator.importBackup(
-            addressC, parsedV3(3UL), fixedTime, Dispatchers.Unconfined
+            address = addressC,
+            backup = parsedV3(3UL),
+            gate = ImportGateResult.allowed(),
+            savedAt = fixedTime,
+            dispatcher = Dispatchers.Unconfined
         )
         assertEquals(VaultCacheOperationResult.NoLocalCache, missingImport)
         assertEquals(
@@ -299,10 +317,20 @@ class PasswordVaultSyncCoordinatorTest {
         )
         val parsedConcurrent = parsedV3(1UL, device = "Concurrent")
         val job1 = async(Dispatchers.Default) {
-            coordinator.importBackup(addressC, parsedConcurrent, fixedTime)
+            coordinator.importBackup(
+                address = addressC,
+                backup = parsedConcurrent,
+                gate = ImportGateResult.allowed(),
+                savedAt = fixedTime
+            )
         }
         val job2 = async(Dispatchers.Default) {
-            coordinator.importBackup(addressC, parsedConcurrent, fixedTime)
+            coordinator.importBackup(
+                address = addressC,
+                backup = parsedConcurrent,
+                gate = ImportGateResult.allowed(),
+                savedAt = fixedTime
+            )
         }
         val results = listOf(job1.await(), job2.await())
         assertTrue(results.all { it is VaultCacheOperationResult.Saved })
@@ -469,6 +497,298 @@ class PasswordVaultSyncCoordinatorTest {
         // Other/unset address still has no cache.
         assertEquals(VaultCacheReadResult.Missing, cacheStore.read(addressB))
         assertNotNull(VaultCacheAddress.normalize(addressA))
+    }
+
+    @Test
+    fun exportPortRunsOnInjectedDispatcherThreadAndFailureStaysSecretFree() = runBlocking {
+        val root = newRoot()
+        val coordinator = coordinator(root)
+        val meta = buildValidMeta()
+        coordinator.replaceCacheFromKeyboard(
+            addressA, 7UL, "Keyboard", meta, listOf(buildValidRecord("Alpha")), fixedTime,
+            dispatcher = Dispatchers.Unconfined
+        )
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "vault-export-dispatcher")
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        try {
+            val callerThread = Thread.currentThread().name
+            val portThreads = mutableListOf<String>()
+            val port = ExplicitBackupExportPort { payload, _ ->
+                portThreads.add(Thread.currentThread().name)
+                assertTrue(payload.contains("\"version\": 3,"))
+            }
+            val exported = coordinator.exportExplicit(
+                address = addressA,
+                fileName = "backup.json",
+                exportedAt = fixedTime,
+                port = port,
+                dispatcher = dispatcher
+            )
+            assertTrue(exported is VaultBackupExportResult.Exported)
+            assertEquals(1, portThreads.size)
+            assertTrue(portThreads.single().startsWith("vault-export-dispatcher"))
+            assertFalse(portThreads.single() == callerThread)
+
+            val secret = "ExportDispatcherSecret_77"
+            val failureThreads = mutableListOf<String>()
+            val failingPort = ExplicitBackupExportPort { _, _ ->
+                failureThreads.add(Thread.currentThread().name)
+                throw IOException("failed $secret")
+            }
+            val failed = coordinator.exportExplicit(
+                address = addressA,
+                fileName = "backup.json",
+                exportedAt = fixedTime,
+                port = failingPort,
+                dispatcher = dispatcher
+            )
+            assertTrue(failed is VaultBackupExportResult.Failed)
+            assertEquals("IOException", (failed as VaultBackupExportResult.Failed).errorClassName)
+            assertFalse(failed.toString().contains(secret))
+            assertFalse(LocalBackupFailureLog.exportMessage(failed.errorClassName).contains(secret))
+            assertEquals(1, failureThreads.size)
+            assertTrue(failureThreads.single().startsWith("vault-export-dispatcher"))
+            assertFalse(failureThreads.single() == callerThread)
+        } finally {
+            dispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun importBackupRefusesEveryBlockedGateAndMutatesNothing() = runBlocking {
+        val root = newRoot()
+        val coordinator = coordinator(root)
+        val cacheStore = PasswordVaultCacheStore(root)
+        val meta = buildValidMeta()
+        coordinator.replaceCacheFromKeyboard(
+            addressA, 10UL, "KB A", meta, listOf(buildValidRecord("Alpha")), fixedTime,
+            dispatcher = Dispatchers.Unconfined
+        )
+        val entryBefore = (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
+        val file = cacheStore.entryFile(addressA)
+        val bytesBefore = file.readBytes()
+        val backup = parsedV3(99UL, device = "Blocked")
+        val expected = ExpectedPreviousCache.Loaded(addressA, 10UL, false)
+
+        val blockedReasons = ImportGateReason.values().filter { it != ImportGateReason.ALLOWED }
+        assertTrue(blockedReasons.contains(ImportGateReason.CACHE_ADDRESS_MISMATCH))
+        for (reason in blockedReasons) {
+            val result = coordinator.importBackup(
+                address = addressA,
+                backup = backup,
+                gate = ImportGateResult.blocked(reason),
+                savedAt = "2026-12-26T13:14:16Z",
+                expectedPrevious = expected,
+                dispatcher = Dispatchers.Unconfined
+            )
+            assertTrue("reason=$reason must be rejected", result is VaultCacheOperationResult.Rejected)
+            assertTrue(
+                "reason should be named: $result",
+                (result as VaultCacheOperationResult.Rejected).reason.contains(reason.name)
+            )
+            assertEquals(entryBefore, (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry)
+            assertArrayEquals(bytesBefore, file.readBytes())
+        }
+
+        // Allowed gate with a stale expected address is also rejected.
+        val mismatch = coordinator.importBackup(
+            address = addressA,
+            backup = backup,
+            gate = ImportGateResult.allowed(),
+            savedAt = "2026-12-26T13:14:16Z",
+            expectedPrevious = ExpectedPreviousCache.Loaded(addressB, 10UL, false),
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(mismatch is VaultCacheOperationResult.Rejected)
+        assertTrue((mismatch as VaultCacheOperationResult.Rejected).reason.contains("address"))
+        assertEquals(entryBefore, (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry)
+        assertArrayEquals(bytesBefore, file.readBytes())
+
+        // Allowed path still advances A_old + 1 and sets pending.
+        val applied = coordinator.importBackup(
+            address = addressA,
+            backup = backup,
+            gate = ImportGateResult.allowed(),
+            savedAt = "2026-12-26T13:14:16Z",
+            expectedPrevious = expected,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(applied is VaultCacheOperationResult.Saved)
+        val entryAfter = (applied as VaultCacheOperationResult.Saved).entry
+        assertEquals(11UL, entryAfter.localRevision)
+        assertTrue(entryAfter.localChangePending)
+        assertEquals(entryAfter, (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry)
+    }
+
+    @Test
+    fun staleResolutionAndConcurrentActionsCannotOverwriteNewerCache() = runBlocking {
+        val root = newRoot()
+        val coordinator = coordinator(root)
+        val cacheStore = PasswordVaultCacheStore(root)
+        val meta = buildValidMeta()
+        val records = listOf(buildValidRecord("Alpha"))
+        coordinator.replaceCacheFromKeyboard(
+            addressA, 5UL, "KB A", meta, records, fixedTime,
+            dispatcher = Dispatchers.Unconfined
+        )
+        val staleExpected = ExpectedPreviousCache.Loaded(addressA, 5UL, false)
+        coordinator.replaceCacheFromKeyboard(
+            addressA, 7UL, "KB A new", meta, records, fixedTime,
+            expectedPrevious = staleExpected, dispatcher = Dispatchers.Unconfined
+        )
+        val newerBytes = cacheStore.entryFile(addressA).readBytes()
+
+        // A stale resolution based on revision 5 cannot overwrite the newer 7.
+        val staleAttempt = coordinator.replaceCacheFromKeyboard(
+            addressA, 5UL, "Stale Keyboard", meta, records, fixedTime,
+            expectedPrevious = staleExpected,
+            allowRevisionDowngrade = true,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(staleAttempt is VaultCacheOperationResult.Rejected)
+        assertArrayEquals(newerBytes, cacheStore.entryFile(addressA).readBytes())
+        assertEquals(
+            7UL,
+            (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry.localRevision
+        )
+
+        // Even unchecked writes refuse a lower revision unless explicitly allowed.
+        val downgrade = coordinator.replaceCacheFromKeyboard(
+            addressA, 5UL, "Downgrade", meta, records, fixedTime,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(downgrade is VaultCacheOperationResult.Rejected)
+        assertArrayEquals(newerBytes, cacheStore.entryFile(addressA).readBytes())
+
+        // Concurrent actions with the same expected previous: exactly one wins.
+        val expected = ExpectedPreviousCache.Loaded(addressA, 7UL, false)
+        val job8 = async(Dispatchers.Default) {
+            coordinator.replaceCacheFromKeyboard(
+                addressA, 8UL, "Writer8", meta, records, fixedTime,
+                expectedPrevious = expected
+            )
+        }
+        val job9 = async(Dispatchers.Default) {
+            coordinator.replaceCacheFromKeyboard(
+                addressA, 9UL, "Writer9", meta, records, fixedTime,
+                expectedPrevious = expected
+            )
+        }
+        val results = listOf(job8.await(), job9.await())
+        assertEquals(1, results.count { it is VaultCacheOperationResult.Saved })
+        assertEquals(1, results.count { it is VaultCacheOperationResult.Rejected })
+        val finalEntry = (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
+        assertTrue(finalEntry.localRevision == 8UL || finalEntry.localRevision == 9UL)
+        assertEquals(addressA, finalEntry.address)
+    }
+
+    @Test
+    fun failedLegacyRetirementAfterCacheWriteKeepsCacheAndCanRetry() = runBlocking {
+        for (throwOnDelete in listOf(false, true)) {
+            val root = newRoot()
+            writeLegacySnapshot(root)
+            val realLegacyStore = PasswordBackupLocalStore(root)
+            val failingStore = FailingDeleteLegacyStore(
+                delegate = realLegacyStore,
+                throwOnDelete = throwOnDelete,
+                failDelete = true
+            )
+            val cacheStore = PasswordVaultCacheStore(root)
+            val coordinator = PasswordVaultSyncCoordinator(
+                cacheStore = cacheStore,
+                legacyStore = failingStore,
+                base64 = base64,
+                clock = fixedClock
+            )
+            val meta = buildValidMeta()
+            val records = listOf(buildValidRecord("Alpha"))
+            val result = coordinator.replaceCacheFromKeyboard(
+                address = addressA,
+                revision = 5UL,
+                deviceName = "Keyboard",
+                meta = meta,
+                records = records,
+                savedAt = fixedTime,
+                retireLegacySnapshot = true,
+                expectedPrevious = ExpectedPreviousCache.Missing,
+                dispatcher = Dispatchers.Unconfined
+            )
+            assertTrue("throw=$throwOnDelete result=$result", result is VaultCacheOperationResult.Saved)
+            val saved = result as VaultCacheOperationResult.Saved
+            assertTrue("throw=$throwOnDelete", saved.legacyRetirementPending)
+            assertNotNull(saved.legacyRetirementErrorClassName)
+            assertEquals(
+                saved.entry,
+                (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
+            )
+            assertTrue(realLegacyStore.read() is LocalBackupReadResult.Loaded)
+            assertTrue(realLegacyStore.snapshotFile.exists())
+
+            failingStore.failDelete = false
+            assertEquals(
+                LegacyRetirementResult.Retired,
+                coordinator.retireLegacySnapshot(Dispatchers.Unconfined)
+            )
+            assertTrue(realLegacyStore.read() is LocalBackupReadResult.Missing)
+            assertFalse(realLegacyStore.snapshotFile.exists())
+            assertEquals(
+                saved.entry,
+                (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
+            )
+        }
+    }
+
+    @Test
+    fun confirmMigrationCannotWriteAfterAnotherPathCreatedCache() = runBlocking {
+        val root = newRoot()
+        writeLegacySnapshot(root)
+        val coordinator = coordinator(root)
+        val cacheStore = PasswordVaultCacheStore(root)
+        val legacyStore = PasswordBackupLocalStore(root)
+        val meta = buildValidMeta()
+        val records = listOf(buildValidRecord("Alpha"))
+        coordinator.replaceCacheFromKeyboard(
+            addressA, 8UL, "Concurrent", meta, records, fixedTime,
+            dispatcher = Dispatchers.Unconfined
+        )
+        val before = cacheStore.entryFile(addressA).readBytes()
+        val migration = coordinator.replaceCacheFromKeyboard(
+            address = addressA,
+            revision = 5UL,
+            deviceName = "Keyboard",
+            meta = meta,
+            records = records,
+            savedAt = fixedTime,
+            retireLegacySnapshot = true,
+            expectedPrevious = ExpectedPreviousCache.Missing,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(migration is VaultCacheOperationResult.Rejected)
+        assertArrayEquals(before, cacheStore.entryFile(addressA).readBytes())
+        assertEquals(
+            8UL,
+            (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry.localRevision
+        )
+        assertTrue(legacyStore.read() is LocalBackupReadResult.Loaded)
+    }
+
+    private class FailingDeleteLegacyStore(
+        private val delegate: LocalBackupStore,
+        private val throwOnDelete: Boolean,
+        var failDelete: Boolean
+    ) : LocalBackupStore {
+        override fun write(backup: LocalVaultBackup) = delegate.write(backup)
+        override fun read(): LocalBackupReadResult = delegate.read()
+        override fun delete(): Boolean {
+            if (failDelete) {
+                if (throwOnDelete) throw IOException("injected legacy delete failure")
+                return false
+            }
+            return delegate.delete()
+        }
     }
 
     private class FailingOps(

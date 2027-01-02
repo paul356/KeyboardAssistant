@@ -456,40 +456,10 @@ object PasswordBackupParser {
 }
 
 /**
- * Pure export helpers: builds the JSON from UI state or a validated cache
- * entry, suggests a filename and formats the ISO-8601 export timestamp.
+ * Pure export helpers: builds the JSON from a validated cache entry or legacy
+ * v2 UI state payload, suggests a filename and formats the ISO-8601 timestamp.
  */
 object PasswordBackupExport {
-    fun buildPayload(
-        state: PasswordsUiState,
-        deviceName: String,
-        exportedAt: String,
-        vaultRevision: ULong,
-        base64: Base64TextEncoder
-    ): String? {
-        val meta: VaultMeta
-        val records: List<VaultRecord>
-        when (state) {
-            is PasswordsUiState.Empty -> {
-                meta = state.meta
-                records = emptyList()
-            }
-            is PasswordsUiState.Records -> {
-                meta = state.meta
-                records = state.records
-            }
-            else -> return null
-        }
-        return PasswordBackupJson.build(
-            meta,
-            records,
-            deviceName,
-            exportedAt,
-            vaultRevision,
-            base64
-        )
-    }
-
     fun buildLegacyV2Payload(
         state: PasswordsUiState,
         deviceName: String,

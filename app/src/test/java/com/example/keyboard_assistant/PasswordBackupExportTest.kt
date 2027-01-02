@@ -5,8 +5,6 @@ package com.example.keyboard_assistant
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Clock
@@ -20,6 +18,21 @@ class PasswordBackupExportTest {
     private val base64 = Base64TextEncoder { bytes ->
         Base64.getEncoder().encodeToString(bytes)
     }
+
+    private fun entry(
+        meta: VaultMeta,
+        records: List<VaultRecord>,
+        deviceName: String,
+        revision: ULong,
+        savedAt: String = "2026-12-26T13:14:15Z"
+    ): VaultCacheEntry = createCacheEntryFromKeyboard(
+        address = "AA:BB:CC:DD:EE:FF",
+        revision = revision,
+        deviceName = deviceName,
+        savedAt = savedAt,
+        meta = meta,
+        records = records
+    )
 
     private fun extractString(json: String, key: String, from: Int = 0, to: Int = json.length): String {
         val marker = "\"$key\": \""
@@ -57,21 +70,17 @@ class PasswordBackupExportTest {
         )
         val record2 = VaultRecordParser.parse(record2Bytes)
 
-        val state = PasswordsUiState.Records(
-            meta = meta,
-            records = listOf(record1, record2),
-            corruptNames = listOf("Bad One", "Bad Two", "Bad Three")
-        )
         val revision = 12345678901234567890UL
-        val json = PasswordBackupExport.buildPayload(
-            state = state,
-            deviceName = "KB \"A\"\n\\B",
+        val output = PasswordBackupExport.buildPayloadFromCache(
+            entry = entry(
+                meta = meta,
+                records = listOf(record1, record2),
+                deviceName = "KB \"A\"\n\\B",
+                revision = revision
+            ),
             exportedAt = "2026-12-26T13:14:15Z",
-            vaultRevision = revision,
             base64 = base64
         )
-        assertNotNull(json)
-        val output = json!!
 
         // Exact key order (top-level, then each record).
         val keyRegex = Regex("\"([a-z_]+)\":")
@@ -135,15 +144,17 @@ class PasswordBackupExportTest {
     fun emptyInitializedVaultExportsMetaAndEmptyRecords() {
         val metaBytes = buildMetaBytes()
         val meta = VaultMetaParser.parse(metaBytes)
-        val json = PasswordBackupExport.buildPayload(
-            state = PasswordsUiState.Empty(meta),
-            deviceName = "Keyboard",
+        val json = PasswordBackupExport.buildPayloadFromCache(
+            entry = entry(
+                meta = meta,
+                records = emptyList(),
+                deviceName = "Keyboard",
+                revision = 7UL
+            ),
             exportedAt = "2026-12-26T13:14:15Z",
-            vaultRevision = 7UL,
             base64 = base64
         )
-        assertNotNull(json)
-        assertTrue(json!!.contains("\"version\": 3,"))
+        assertTrue(json.contains("\"version\": 3,"))
         assertTrue(json.contains("\"vault_revision\": 7,"))
         assertTrue(json.contains("\"records\": []"))
         assertFalse(json.contains("\"id\""))
@@ -163,17 +174,16 @@ class PasswordBackupExportTest {
         val meta = buildValidMeta()
         val first = buildValidRecord(name = "Alpha")
         val second = buildValidRecord(name = "OnlyValid")
-        val json = PasswordBackupExport.buildPayload(
-            state = PasswordsUiState.Records(
-                meta,
-                listOf(first, second),
-                corruptNames = listOf("Missing", "Bad")
+        val json = PasswordBackupExport.buildPayloadFromCache(
+            entry = entry(
+                meta = meta,
+                records = listOf(first, second),
+                deviceName = "Keyboard",
+                revision = 9UL
             ),
-            deviceName = "Keyboard",
             exportedAt = "2026-12-26T13:14:15Z",
-            vaultRevision = 9UL,
             base64 = base64
-        )!!
+        )
         val names = Regex("\"name\": \"([^\"]+)\"").findAll(json)
             .map { it.groupValues[1] }
             .toList()
@@ -185,49 +195,44 @@ class PasswordBackupExportTest {
     }
 
     @Test
-    fun exportIsUnavailableForNonInitializedStates() {
-        val meta = buildValidMeta()
-        val notExportable = listOf(
-            PasswordsUiState.Disconnected("Disconnected"),
-            PasswordsUiState.Idle,
-            PasswordsUiState.Loading,
-            PasswordsUiState.Unsupported,
-            PasswordsUiState.Uninitialized,
-            PasswordsUiState.Error("bad")
+    fun exportGateBlocksMissingCacheAndUnsupportedFirmware() {
+        val missing = PasswordVaultExportGate.evaluate(
+            ExportGateInput(VaultCacheReadResult.Missing, firmwareUnsupported = false)
         )
-        for (state in notExportable) {
-            assertNull(
-                "state=$state",
-                PasswordBackupExport.buildPayload(
-                    state = state,
-                    deviceName = "Keyboard",
-                    exportedAt = "2026-12-26T13:14:15Z",
-                    vaultRevision = 1UL,
-                    base64 = base64
-                )
-            )
-        }
-        // Sanity check that the fixture itself is exportable.
-        assertNotNull(
-            PasswordBackupExport.buildPayload(
-                PasswordsUiState.Empty(meta),
-                "Keyboard",
-                "2026-12-26T13:14:15Z",
-                1UL,
-                base64
+        assertFalse(missing.allowed)
+        assertEquals(ExportGateReason.NO_CACHE, missing.reason)
+        val loaded = VaultCacheReadResult.Loaded(
+            entry(
+                meta = buildValidMeta(),
+                records = emptyList(),
+                deviceName = "Keyboard",
+                revision = 1UL
             )
         )
+        assertTrue(
+            PasswordVaultExportGate.evaluate(
+                ExportGateInput(loaded, firmwareUnsupported = false)
+            ).allowed
+        )
+        val unsupported = PasswordVaultExportGate.evaluate(
+            ExportGateInput(loaded, firmwareUnsupported = true)
+        )
+        assertFalse(unsupported.allowed)
+        assertEquals(ExportGateReason.UNSUPPORTED_FIRMWARE, unsupported.reason)
     }
 
     @Test
     fun utf8RoundTripAndNonAsciiDeviceName() {
-        val json = PasswordBackupExport.buildPayload(
-            state = PasswordsUiState.Empty(buildValidMeta()),
-            deviceName = "键盘",
+        val json = PasswordBackupExport.buildPayloadFromCache(
+            entry = entry(
+                meta = buildValidMeta(),
+                records = emptyList(),
+                deviceName = "键盘",
+                revision = 1UL
+            ),
             exportedAt = "2026-12-26T13:14:15Z",
-            vaultRevision = 1UL,
             base64 = base64
-        )!!
+        )
         val bytes = json.toByteArray(Charsets.UTF_8)
         assertEquals(json, bytes.toString(Charsets.UTF_8))
         assertTrue(json.contains("\"device\": \"键盘\""))
