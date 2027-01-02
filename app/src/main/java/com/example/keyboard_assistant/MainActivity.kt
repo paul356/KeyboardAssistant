@@ -129,6 +129,13 @@ class MainActivity : ComponentActivity() {
                         viewModel.exportPasswordBackup(uri, fileName)
                     }
                 }
+                val openBackupDocumentLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.importPasswordBackupFromUri(uri)
+                    }
+                }
 
                 // Show snackbar when there's a user message
                 LaunchedEffect(userMessage) {
@@ -160,6 +167,11 @@ class MainActivity : ComponentActivity() {
                                 val fileName = PasswordBackupExport.suggestFileName()
                                 pendingBackupFileName = fileName
                                 createBackupDocumentLauncher.launch(fileName)
+                            }
+                        },
+                        onImportBackupClick = {
+                            if (viewModel.requestPasswordBackupImport()) {
+                                openBackupDocumentLauncher.launch(arrayOf("application/json"))
                             }
                         },
                         modifier = Modifier.padding(innerPadding)
@@ -316,6 +328,7 @@ fun SimplifiedMainScreen(
     onSyncClick: () -> Unit,
     onLongPressSyncButton: () -> Unit,
     onExportBackupClick: () -> Unit,
+    onImportBackupClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val keyboardState by viewModel.keyboardState.collectAsState()
@@ -330,6 +343,8 @@ fun SimplifiedMainScreen(
     val passwordAdminSupported by viewModel.passwordAdminSupported.collectAsState()
     val passwordManagementState by viewModel.passwordManagementState.collectAsState()
     val vaultSyncState by viewModel.vaultSyncState.collectAsState()
+    val pendingBackupImport by viewModel.pendingBackupImport.collectAsState()
+    val pendingRestoreConfirmation by viewModel.pendingRestoreConfirmation.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -400,6 +415,10 @@ fun SimplifiedMainScreen(
                         managementState = passwordManagementState,
                         onRefresh = { viewModel.refreshPasswords() },
                         onExportBackup = onExportBackupClick,
+                        onImportBackup = onImportBackupClick,
+                        pendingBackupImport = pendingBackupImport,
+                        onConfirmBackupImport = { viewModel.confirmPendingBackupImport() },
+                        onCancelBackupImport = { viewModel.cancelPendingBackupImport() },
                         onClearManagementFeedback = { viewModel.clearPasswordManagementFeedback() },
                         onSetupVault = { localPassword ->
                             viewModel.setupPasswordVault(localPassword)
@@ -436,6 +455,13 @@ fun SimplifiedMainScreen(
                         onConfirmLegacyMigration = { viewModel.confirmLegacyMigration() },
                         onCancelLegacyMigration = { viewModel.cancelLegacyMigration() },
                         onRestoreKeyboardFromLocal = { viewModel.restoreKeyboardFromLocalCache() },
+                        pendingRestoreConfirmation = pendingRestoreConfirmation,
+                        onConfirmRestoreKeyboardFromLocal = {
+                            viewModel.confirmRestoreKeyboardFromLocal()
+                        },
+                        onCancelRestoreKeyboardFromLocal = {
+                            viewModel.cancelRestoreKeyboardFromLocal()
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

@@ -74,6 +74,10 @@ fun PasswordsScreen(
     managementState: PasswordManagementUiState,
     onRefresh: () -> Unit,
     onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    pendingBackupImport: PendingBackupImport?,
+    onConfirmBackupImport: () -> Unit,
+    onCancelBackupImport: () -> Unit,
     onClearManagementFeedback: () -> Unit,
     onSetupVault: (localPassword: String) -> Unit,
     onAddPassword: (
@@ -102,6 +106,9 @@ fun PasswordsScreen(
     onConfirmLegacyMigration: () -> Unit,
     onCancelLegacyMigration: () -> Unit,
     onRestoreKeyboardFromLocal: () -> Unit,
+    pendingRestoreConfirmation: RestoreKeyboardConfirmation?,
+    onConfirmRestoreKeyboardFromLocal: () -> Unit,
+    onCancelRestoreKeyboardFromLocal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val records = (state as? PasswordsUiState.Records)?.records ?: emptyList()
@@ -126,6 +133,14 @@ fun PasswordsScreen(
         )
     )
     val canExport = exportGate.allowed
+    val canImportBackup = vaultSyncState.importGate.allowed &&
+        !managementState.busy &&
+        !managementState.requiresRefresh &&
+        !isExporting &&
+        !vaultSyncState.exporting &&
+        !vaultSyncState.busy &&
+        !vaultSyncState.loading &&
+        pendingBackupImport == null
 
     LaunchedEffect(state) {
         if (state is PasswordsUiState.Disconnected ||
@@ -175,6 +190,7 @@ fun PasswordsScreen(
 
         VaultSyncStatusArea(
             snapshot = vaultSyncState,
+            managementRequiresRefresh = managementState.requiresRefresh,
             onUseKeyboardVersion = onUseKeyboardVersion,
             onConfirmLegacyMigration = onConfirmLegacyMigration,
             onCancelLegacyMigration = onCancelLegacyMigration,
@@ -256,6 +272,28 @@ fun PasswordsScreen(
         ) {
             Text(
                 text = PasswordVaultExportGate.unavailableMessage(exportGate.reason),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        OutlinedButton(
+            onClick = onImportBackup,
+            enabled = canImportBackup,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Import backup (从 JSON 导入)")
+        }
+        if (!canImportBackup) {
+            if (managementState.requiresRefresh) {
+                Text(
+                    text = PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            Text(
+                text = IMPORT_REQUIRES_SYNC_MESSAGE,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -386,11 +424,151 @@ fun PasswordsScreen(
             onDelete = { openDialog(PasswordDialog.Delete(current.info)) }
         )
     }
+
+    pendingBackupImport?.let { pending ->
+        BackupImportPreviewDialog(
+            pending = pending,
+            onConfirm = onConfirmBackupImport,
+            onCancel = onCancelBackupImport
+        )
+    }
+
+    pendingRestoreConfirmation?.let { confirmation ->
+        RestoreKeyboardConfirmationDialog(
+            confirmation = confirmation,
+            onConfirm = onConfirmRestoreKeyboardFromLocal,
+            onCancel = onCancelRestoreKeyboardFromLocal
+        )
+    }
+}
+
+@Composable
+private fun BackupImportPreviewDialog(
+    pending: PendingBackupImport,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val preview = pending.preview
+    PasswordDialogShell(
+        title = "Import Backup Preview",
+        busy = false,
+        onDismiss = onCancel
+    ) {
+        DetailRow("Record count", preview.recordCount.toString())
+        DetailRow("Exported at", preview.exportedAt)
+        DetailRow(
+            "JSON source revision",
+            PasswordImportFlow.sourceRevisionText(preview)
+        )
+        DetailRow("Device name", preview.deviceName)
+        DetailRow("Schema version", "v${preview.schemaVersion}")
+        if (preview.warnings.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            preview.warnings.forEach { warning ->
+                Text(
+                    text = warning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "The backup contains encrypted records only. No plaintext passwords are " +
+                "shown, and the JSON source revision is never used as the local revision.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = IMPORT_OVERWRITE_CONFIRMATION_MESSAGE,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.error
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(
+                onClick = onCancel,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("取消")
+            }
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("确认")
+            }
+        }
+    }
+}
+
+@Composable
+private fun RestoreKeyboardConfirmationDialog(
+    confirmation: RestoreKeyboardConfirmation,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    PasswordDialogShell(
+        title = "Restore Keyboard from Local Cache",
+        busy = false,
+        onDismiss = onCancel
+    ) {
+        Text(
+            text = confirmation.warningText(),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        DetailRow("Device", confirmation.deviceName)
+        DetailRow(
+            "Keyboard revision",
+            confirmation.keyboardRevision?.toString() ?: "none (no vault)"
+        )
+        DetailRow("Local backup revision", confirmation.localRevision.toString())
+        DetailRow("Records", confirmation.entry.records.size.toString())
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "The keyboard vault is replaced only after explicit confirmation. " +
+                "Cancel leaves the local cache and keyboard untouched.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(
+                onClick = onCancel,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("取消")
+            }
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("确认")
+            }
+        }
+    }
 }
 
 @Composable
 private fun VaultSyncStatusArea(
     snapshot: PasswordVaultSyncSnapshot,
+    managementRequiresRefresh: Boolean,
     onUseKeyboardVersion: () -> Unit,
     onConfirmLegacyMigration: () -> Unit,
     onCancelLegacyMigration: () -> Unit,
@@ -434,18 +612,30 @@ private fun VaultSyncStatusArea(
                 }
             }
             if (ui.showRestoreFromLocal) {
+                val restoreEnabled = ui.restoreEnabled &&
+                    actionsEnabled &&
+                    !managementRequiresRefresh
                 OutlinedButton(
                     onClick = onRestoreKeyboardFromLocal,
-                    enabled = ui.restoreEnabled && actionsEnabled,
+                    enabled = restoreEnabled,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Restore keyboard from local cache")
                 }
-                ui.restoreExplanation?.let { explanation ->
+                val explanation = if (managementRequiresRefresh) {
+                    PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE
+                } else {
+                    ui.restoreExplanation
+                }
+                explanation?.let {
                     Text(
-                        text = explanation,
+                        text = it,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (managementRequiresRefresh) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }
