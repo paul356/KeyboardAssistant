@@ -11,7 +11,7 @@ Changes are synced back to the keyboard over BLE.
 - View and edit key mappings across multiple layers
 - Manage macros
 - Persist layout changes to the keyboard via BLE GATT
-- Passwords tab for listing/reading the encrypted vault, explicit v3 backup export from a per-keyboard local sync cache with revision/pending state, and managing records by name
+- Passwords tab for listing/reading the encrypted vault, explicit v3 backup export/JSON backup import on a per-keyboard local sync cache with revision/pending state, restoring the keyboard from the local cache over BLE, and managing records by name
 
 ## Passwords tab: encrypted vault management and backup
 
@@ -56,7 +56,7 @@ supports it, manages records keyed by their plaintext name:
 
 The page shows vault status (disconnected/scanning, loading, firmware unsupported,
 uninitialized, empty, records, busy/lockout/error) and Refresh, Add Password,
-Export Backup, plus per-record View details, Edit and Delete. Each record is
+Export Backup, Import backup (从 JSON 导入), plus per-record View details, Edit and Delete. Each record is
 listed by its plaintext name and encrypted record size; details show the name,
 encrypted sizes and record format metadata. The App never decrypts records and
 never fetches, displays, logs or stores existing plaintext passwords.
@@ -127,12 +127,13 @@ automatically.
 
 `local_change_pending` rules:
 
-- Set to `true` by JSON import or local edits (downstream features). The pure
-  `importBackupToCache` helper only applies when a local cache already exists
-  for the address, replaces metadata and all records atomically, sets
-  `A = A_old + 1` (never the JSON revision + 1), and sets pending to `true`.
-  Legacy v2 imports are allowed with an unknown source revision (`null`).
-  Import never writes to the keyboard or SAF and never decrypts records.
+- Set to `true` by JSON import or local edits. The pure `importBackupToCache`
+  helper and production JSON import flow only apply when a local cache already
+  exists for the address, replace metadata and all records atomically, set
+  `A = A_old + 1` (never the JSON revision + 1), and set pending to `true`.
+  Legacy v2 imports are allowed with an unknown source revision (`null`) and a
+  warning. Import never writes to the keyboard or SAF, never touches the legacy
+  snapshot and never decrypts records.
 - Cleared by a successful keyboard download/replacement (`A = K`,
   `pending = false`), by explicit keyboard-version adoption in a conflict, or
   after the keyboard accepts the local cache (`markAcceptedByKeyboard(address,
@@ -188,11 +189,13 @@ values only:
 - **`K < A`**: local-newer conflict. Never overwrite local or silently push;
   the import gate is false. Explicit choices: (1) **Use keyboard version**
   replaces the local cache with the keyboard copy (`A = K`, `pending = false`);
-  (2) **Restore keyboard from local cache** is allowed only when `A > K` with
-  explicit user confirmation. Keyboard restore writeback is not implemented in
-  this release; the UI shows the option as unavailable with an explanation and
-  keeps the local cache unchanged. After a downstream restore is accepted the
-  App clears pending for `A` without changing `A`.
+  (2) **Restore keyboard from local cache** is allowed only when `A > K` (or
+  when the keyboard has no vault) with explicit user confirmation and a
+  supported E104/E105 restore port. The restore button is enabled only when the
+  BLE keyboard is connected and exposes the admin/restore characteristics; it
+  keeps an unavailable explanation otherwise. Nothing is written until the
+  confirmation dialog's confirm action is pressed. After the keyboard accepts
+  the restore (COMMIT OK), the App clears pending for `A` without changing `A`.
 - **Initialized legacy keyboard with `K = 0`**: behaves as `K < A` when `A > 0`
   (local-newer conflict).
 - **Legacy cache without revision**: fetch the keyboard and require an explicit
@@ -267,19 +270,138 @@ more than 255 records, documents over 256 KiB, invalid record names (trimmed
 `raw_record`, as well as trailing data. Metadata and raw record bytes are
 preserved byte-for-byte without decrypting or re-encrypting. It returns preview
 data (record count, `exported_at`, device, source revision — `null` for v2 —
-warnings and legacy flag) and never plaintext passwords. The JSON import UI flow
-and keyboard restore writeback are not part of this release.
+warnings and legacy flag) and never plaintext passwords.
+
+### JSON import flow (local cache only)
+
+**Import backup (从 JSON 导入)** is enabled only when the production
+`ImportGate` allows import (connected, synced vault read succeeded, kind-3
+revision supported, valid cache for the current address, `A == K`, no pending
+local changes and no conflict) and no management/export/sync operation is in
+flight (`managementState.busy`, exporting state, `vaultSyncState.busy` or
+`loading`). When disabled, the page shows **“请先同步键盘密码库后再导入 JSON”**
+near the entry; a stale click that still reaches the ViewModel reports the same
+guidance and does not launch a picker.
+
+The entry opens the Android Storage Access Framework `OpenDocument` picker with
+MIME type `application/json`; no legacy storage permission is requested. The
+selected URI is read only for that file on an IO dispatcher with a hard
+**256 KiB** streaming byte cap (checked while reading, before parsing, stream
+closed on every path). Text must be strict UTF-8 without a BOM; malformed bytes
+or a BOM are rejected with a clear error. The document is parsed by the strict
+`PasswordBackupParser`; read/size/UTF-8/parse errors show a clear message
+(including size/format/version/name/record reason where available), keep the
+current cache untouched and never offer confirmation. No BLE/restore/export path
+is called during read or import.
+
+On a successful parse the App holds an immutable pending preview (captured
+target address and expected previous cache) and shows a preview/confirmation
+dialog containing record count, `exported_at`, JSON source revision (`unknown`
+for legacy v2), device name and warnings (including the legacy v2 warning). The
+preview contains no plaintext passwords and does not display raw blobs or record
+names. The dialog shows the exact overwrite warning
+**“将使用导入的 JSON 文件内容替换当前的安全密码设置。”** with **“取消”** and
+**“确认”** actions. Cancel clears the preview and leaves cache/state untouched.
+The preview is cleared on target/address change, disconnect, busy/loading/export
+changes, and after completion or cancel; confirmation revalidates the target,
+`ImportGate`, busy/export state and the exact expected previous cache inside the
+serialized sync mutex, rejecting with the blocked reason if anything changed.
+
+Confirming calls the production import path: the entire cache entry is replaced
+with the backup's raw meta/records byte-for-byte, `A = A_old + 1` (ignoring the
+JSON `vault_revision`), `local_change_pending = true`, and a new `savedAt`
+timestamp. Legacy v2 imports the same way with unknown source revision and a
+warning; the legacy v2 snapshot is not deleted. On success the dialog dismisses,
+the password list and vault status reflect the imported local cache/pending
+state without connecting to the keyboard or writing to it, and the App reports
+**“本地版本已变为 N”** using the actual saved local revision. Cache-write
+failures leave the previous cache and pending flag unchanged. Import never
+increments again, never auto-writes the keyboard and never schedules the legacy
+snapshot backup path.
+
+### Restore keyboard from local cache (BLE restore protocol)
+
+Restore is available only from an explicit conflict (`A > K`) or the
+no-keyboard-vault prompt (`A > 0` / no vault); `A == K` (including equal-pending)
+and `A < K` are rejected, and keyboard-newer sync never overwrites the keyboard.
+The restore port is considered available only when the BLE keyboard is connected
+and exposes both `0xE104`/`0xE105`; `restorePortAvailable` is kept in sync with
+connection/admin-support state. Tapping restore shows a confirmation dialog
+warning that the device vault is replaced and the next unlock uses the backup's
+local password, and displays the device name, current keyboard revision (or no
+vault) and local/backup revision with the requirement that local `A` be newer.
+**“取消”** leaves cache/keyboard untouched; no BLE write occurs before
+**“确认”**. Confirm revalidates address, cache entry, resolver decision,
+connected/admin support and busy/export/management state inside the serialized
+sync mutex, sets sync busy for the whole operation, and runs one restore client
+operation under the shared password mutex/cancel token/GATT ownership.
+
+The App uses the existing encrypted `0xE104` write command and `0xE105` 8-byte
+result characteristics (never E101/E102 for restore, no new UUIDs). All frames
+start with version `1`, use little-endian multi-byte fields and respect the
+168-byte frame / MTU limit (`PasswordAdminMtu.canWrite`). Revision fields are
+the **local cache revision A** (never the JSON source revision):
+
+- `5 RESTORE_BEGIN` (12 bytes): `[1,5,count_lo,count_hi,revision(8 LE)]`
+  (`count` 0..255); OK value `0`. The App rejects `A <= keyboardRevision` (if
+  known) and `A == UINT64_MAX` before any BLE write.
+- `6 RESTORE_META` (86 bytes): `[1,6,meta_blob(84)]`; OK value `0`.
+- `7 RESTORE_RECORD` (5 + blob bytes, max 116): `[1,7,slot_lo,slot_hi,blob_len,blob...]`
+  for slots `0..count-1`; raw v3 record blobs 41..111 bytes are sent verbatim
+  (no decrypt/re-encrypt); OK value = new next expected index (`slot + 1`).
+- `8 RESTORE_COMMIT` (10 bytes): `[1,8,revision(8 LE)]`; OK value `count`;
+  atomically switches the keyboard vault and revision to `A`.
+- `9 RESTORE_ABORT` (2 bytes): `[1,9]`; always clears keyboard staging; value
+  `0`.
+
+Result frames are exactly 8 bytes: `[version=1, opcode_echo, status, 0,
+value_lo, value_hi, 0, 0]`. Status mapping: `0=OK`, `1=INVALID_ARG`, `5=FULL`,
+`8=BUSY`, `9=INTERNAL`, `12=REVISION_STALE`, `13=REVISION_REQUIRED`,
+`14=RESTORE_NOT_ACTIVE`, `15=RESTORE_SEQUENCE`, `16=RESTORE_INCOMPLETE`.
+Unknown statuses, wrong length/version/opcode, nonzero reserved bytes or an
+unexpected `value` are protocol failures, never success.
+
+The client executes strictly BEGIN → META → RECORD(0..count-1) → COMMIT with one
+write + one result read per step and no automatic retries. Any transport
+exception, malformed result, non-OK status or cancellation stops immediately
+without sending COMMIT and makes a best-effort `RESTORE_ABORT`; abort failure
+never masks the original error, and coroutine cancellation attempts abort under
+`NonCancellable` before rethrowing. Temporary frame buffers are zeroed and
+frames/blobs/names/secrets are never logged. Only COMMIT OK updates the local
+cache via `markAcceptedByKeyboard(address, A)` (clears pending, keeps `A`),
+attempts a best-effort password-list refresh from the keyboard, and reports the
+restored and prior versions; if that refresh fails the commit is still reported
+with a refresh warning. On failure the keyboard keeps its old vault and local
+cache/pending remain unchanged: `REVISION_STALE` refreshes/syncs state and tells
+the user the keyboard is newer or equal; other firmware statuses and transport
+failures show clear messages and require refresh before retry when the outcome
+is unknown. Restore is never triggered automatically during sync.
 
 ### Current limitations
 
 - This release is verified by JVM unit tests and compile checks only: no
-  device/emulator, Robolectric, runtime BLE or Compose UI verification was run.
-- Kind-3 revision support depends on the keyboard firmware protocol tracked by
-  keyboard issue #100, which is not yet merged in main; real-device revision
-  reads remain untested here.
-- The downstream JSON import UI flow and BLE keyboard restore writeback are not
-  implemented in this release. Restore is exposed only as a validated explicit
-  action; the UI control stays disabled/unavailable until that flow is wired.
+  device/emulator, Robolectric, runtime BLE, SAF picker interaction or Compose
+  UI verification was run. JSON import and BLE restore were validated with
+  pure/JVM tests and compile checks only.
+- Kind-3 revision support and the encrypted restore protocol follow the
+  keyboard firmware protocol (esp32_keyboard issues/PRs #100/#102). Real-device
+  revision reads, SAF file picking and BLE restore writes remain untested here.
+- Manual device validation checklist (not performed in this environment):
+  1. Build/install on a real Android device with a restore-protocol keyboard.
+  2. Connect and sync so the Passwords page shows the import entry enabled;
+     disconnect or create a conflict and confirm the button disables with
+     “请先同步键盘密码库后再导入 JSON”.
+  3. Pick a valid v3 JSON and a legacy v2 JSON with SAF; verify preview fields,
+     exact overwrite text, cancel/confirm behavior and “本地版本已变为 N”.
+  4. Verify oversize (>256 KiB), bad UTF-8/BOM and malformed/unknown-version
+     files show errors and leave the cache unchanged.
+  5. Import a backup and verify the cache shows pending/local revision N+1 and
+     the keyboard is still at its prior revision.
+  6. Trigger Restore keyboard from local cache, verify the confirmation warning
+     and revisions, confirm, and verify the keyboard unlocks with the backup's
+     local password and pending clears at the same local revision.
+  7. Exercise disconnect/timeout during restore and confirm the old keyboard
+     vault is intact, local pending remains, and refresh is required before retry.
 
 ### Firmware requirement
 
@@ -306,15 +428,21 @@ initialized empty new-protocol vault. No data corruption or wrong-record
 display occurs, and no backward compatibility or migration is provided.
 Managing the vault (setup/add/edit/delete) additionally requires firmware
 exposing `0xE104`/`0xE105` and handling the authenticated name-keyed management
-commands. The Keyboard and Macros tabs continue to work normally either way.
+commands; restoring the keyboard from the local cache requires the same
+`0xE104`/`0xE105` characteristics with restore opcodes `5..9` and the 8-byte
+result format above. JSON import itself is local-cache only and requires the
+import gate (synced `A == K` with kind-3 revision support). The Keyboard and
+Macros tabs continue to work normally either way.
 
 ### Security boundaries
 
 The App does not derive or decrypt keys, does not read or reveal plaintext
 passwords, and does not store local passwords or manual secrets. Transient
-password fields are masked/cleared after send or cancel, and command/frame byte
-arrays are zeroed after use. Cache payloads, record names and secrets are never
-logged; failure status reports only error classes. There is no
+password fields are masked/cleared after send or cancel, and command/restore
+frame byte arrays are zeroed after use. JSON import reads only the selected SAF
+document with a 256 KiB cap and strict UTF-8, and never decrypts or logs backup
+contents, record names or secrets. Cache payloads, record names and secrets are
+never logged; failure status reports only error classes. There is no
 input/typing-to-host action and no keyboard Report Target switching in the App;
 on-device Input Password remains a keyboard-only feature. No new permissions or
 external storage are added; only App-private per-address cache entries and the
@@ -350,7 +478,7 @@ automatically.
 
 - Android device with Bluetooth LE support
 - A compatible BLE keyboard firmware
-- Backup-aware firmware for the Passwords tab; kind-3 revision firmware for sync cache/import gate/v3 export; management-aware firmware for vault setup/add/edit/delete (optional)
+- Backup-aware firmware for the Passwords tab; kind-3 revision firmware for sync cache/import gate/v3 export; management/restore-aware firmware (`0xE104`/`0xE105`, restore opcodes 5..9) for vault setup/add/edit/delete and keyboard restore (optional)
 
 ## License
 

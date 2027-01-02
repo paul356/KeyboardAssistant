@@ -1939,6 +1939,38 @@ class BleService(private val context: Context) {
         }
     }
 
+    fun cancelPasswordRestoreOperation() {
+        cancelPendingPasswordOperation("Password restore cancelled")
+    }
+
+    /**
+     * Executes one complete vault restore (BEGIN..COMMIT) on E104/E105 under
+     * the shared password mutex, cancel token and single-in-flight GATT
+     * ownership. Only the connected/admin-supported preconditions are checked
+     * up front; no E101/E102 backup characteristic is used. Every frame is
+     * bounded to 168 bytes by the shared MTU check and is never retried.
+     */
+    suspend fun restorePasswordVault(request: PasswordRestoreRequest): PasswordRestoreOutcome {
+        if (_connectionState.value !is BleConnectionState.Connected) {
+            return PasswordRestoreOutcome.Failed(
+                stage = PasswordRestoreStage.TRANSPORT,
+                status = null,
+                message = "Keyboard is not connected",
+                requiresRefresh = false,
+                transportError = true
+            )
+        }
+        if (!isPasswordAdminSupported()) {
+            return PasswordRestoreOutcome.Unsupported(
+                "Firmware does not support password vault restore"
+            )
+        }
+        return passwordProtocolMutex.withLock {
+            synchronized(passwordLock) { passwordOperationCancelled = false }
+            PasswordRestoreClient(GattPasswordRestoreTransport()).restore(request)
+        }
+    }
+
     private fun isPasswordProtocolReadCharacteristic(uuid: UUID): Boolean {
         return uuid == passwordDataUuid ||
             uuid == passwordAdminResultUuid
@@ -2071,6 +2103,51 @@ class BleService(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    private inner class GattPasswordRestoreTransport : PasswordRestoreTransport {
+        private val delegate = GattPasswordAdminTransport()
+
+        override suspend fun writeCommand(frame: ByteArray) {
+            try {
+                delegate.writeCommand(frame)
+            } catch (e: PasswordAdminException) {
+                throw e.toRestoreException()
+            }
+        }
+
+        override suspend fun readResult(): ByteArray {
+            return try {
+                delegate.readResult()
+            } catch (e: PasswordAdminException) {
+                throw e.toRestoreException()
+            }
+        }
+
+        private fun PasswordAdminException.toRestoreException(): PasswordRestoreException {
+            return when (this) {
+                is PasswordAdminException.Unsupported -> PasswordRestoreException.Unsupported(
+                    message ?: "Firmware does not support password vault restore"
+                )
+                is PasswordAdminException.Disconnected -> PasswordRestoreException.Disconnected(
+                    message ?: "Keyboard is not connected"
+                )
+                is PasswordAdminException.MtuTooSmall -> PasswordRestoreException.MtuTooSmall(
+                    message ?: "Bluetooth MTU is too small for password restore"
+                )
+                is PasswordAdminException.Timeout -> PasswordRestoreException.Timeout(
+                    message ?: "Password restore timed out"
+                )
+                is PasswordAdminException.TransportFailure ->
+                    PasswordRestoreException.TransportFailure(
+                        message = message ?: "Bluetooth operation failed",
+                        status = status
+                    )
+                is PasswordAdminException.Cancelled -> PasswordRestoreException.Cancelled(
+                    message ?: "Password restore cancelled"
+                )
+            }
+        }
+    }
+
     private inner class GattPasswordAdminTransport : PasswordAdminTransport {
         override suspend fun writeCommand(frame: ByteArray) {
             val gatt = requirePasswordAdminGatt()

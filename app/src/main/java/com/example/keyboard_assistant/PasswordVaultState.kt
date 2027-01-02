@@ -61,6 +61,18 @@ object PasswordVaultStateReducer {
         }
     }
 
+    fun fromCacheEntry(entry: VaultCacheEntry): PasswordsUiState {
+        return if (entry.records.isEmpty()) {
+            PasswordsUiState.Empty(entry.meta)
+        } else {
+            PasswordsUiState.Records(
+                meta = entry.meta,
+                records = entry.records,
+                corruptNames = emptyList()
+            )
+        }
+    }
+
     fun canRefresh(state: PasswordsUiState): Boolean {
         return when (state) {
             is PasswordsUiState.Disconnected,
