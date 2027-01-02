@@ -733,8 +733,6 @@ object PasswordRestoreFlow {
         managementRequiresRefresh: Boolean
     ): Boolean = snapshot.restoreRequiresRefresh || managementRequiresRefresh
 
-    fun refreshRequiredMessage(): String = PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE
-
     fun outcomeRequiresRefresh(outcome: PasswordRestoreOutcome): Boolean {
         return outcome is PasswordRestoreOutcome.Cancelled ||
             (outcome is PasswordRestoreOutcome.Failed && outcome.requiresRefresh)

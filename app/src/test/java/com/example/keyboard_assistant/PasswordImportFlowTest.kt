@@ -825,11 +825,6 @@ class PasswordImportFlowTest {
             "将使用导入的 JSON 文件内容替换当前的安全密码设置。",
             IMPORT_OVERWRITE_CONFIRMATION_MESSAGE
         )
-        assertEquals(IMPORT_REQUIRES_SYNC_MESSAGE, PasswordImportFlow.requiresSyncMessage())
-        assertEquals(
-            IMPORT_OVERWRITE_CONFIRMATION_MESSAGE,
-            PasswordImportFlow.overwriteConfirmationMessage()
-        )
     }
 
     @Test

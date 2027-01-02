@@ -208,10 +208,6 @@ sealed interface ImportConfirmBlockReason {
 }
 
 object PasswordImportFlow {
-    fun requiresSyncMessage(): String = IMPORT_REQUIRES_SYNC_MESSAGE
-
-    fun overwriteConfirmationMessage(): String = IMPORT_OVERWRITE_CONFIRMATION_MESSAGE
-
     fun successMessage(localRevision: ULong): String = "本地版本已变为 $localRevision"
 
     fun gateBlockedMessage(reason: ImportGateReason): String {
