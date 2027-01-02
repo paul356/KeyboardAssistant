@@ -91,23 +91,24 @@ lockout seconds for both BAD_AUTH and LOCKED.
 ### Local automatic backup
 
 After every successful vault refresh/sync (or successful management reload), the
-App automatically saves one encrypted snapshot in App-private storage under its
-own files directory; no file picker or storage permission is involved. The
-Passwords tab shows a concise status such as `Local backup saved · 3 records ·
-<timestamp>`, or a non-blocking failure notice keeping the previous valid
-snapshot when a write fails. The snapshot wraps the same v2 backup payload as
-explicit export plus local metadata (`local_snapshot_schema`, `saved_at`,
-`record_count`, `device`, `payload_schema_version`, `payload`) and is replaced
-atomically via a temp file + rename.
+App automatically saves one encrypted snapshot in a dedicated App-private
+`vault-backup` directory; no file picker or storage permission is involved.
+This directory is excluded from Android Auto Backup and device transfer, and is
+never written to public storage. The Passwords tab shows a concise status such
+as `Local backup saved · 3 records · <timestamp>`, or a non-blocking failure
+notice keeping the previous valid snapshot when a write fails. The snapshot
+wraps the same v2 backup payload as explicit export plus local metadata
+(`local_snapshot_schema`, `saved_at`, `record_count`, `device`,
+`payload_schema_version`, `payload`) and is replaced atomically via a temp file
++ rename in the same directory.
 
 The local snapshot contains encrypted records and plaintext record names,
 device names and timestamps only; it never contains plaintext passwords or the
 local unlock password, and saving it never prompts for or uses the local
 password. Clearing App data or uninstalling the App removes the local snapshot;
 files you explicitly exported remain in the location you chose. Automatic
-saves never write to public storage or open a document picker, and the local
-snapshot is not imported/restored automatically (restoring backups remains
-unsupported).
+saves never open a document picker, and the local snapshot is not
+imported/restored automatically (restoring backups remains unsupported).
 
 ### Backup export
 

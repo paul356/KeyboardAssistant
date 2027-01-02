@@ -6,8 +6,6 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- Local encrypted vault snapshots are App-private and excluded from backup. -->
+    <exclude domain="file" path="vault-backup"/>
 </full-backup-content>

@@ -10,6 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.time.Clock
@@ -65,6 +66,81 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
     )
 
+    private fun saveRefresh(
+        coordinator: PasswordVaultLocalBackupCoordinator,
+        result: VaultReadResult,
+        deviceName: String,
+        savedAt: String = fixtureTime
+    ): LocalBackupResult {
+        val backup = coordinator.prepareRefreshBackup(result, deviceName, savedAt)
+            ?: return LocalBackupResult.Skipped
+        return runBlocking {
+            coordinator.saveSerialized(
+                token = coordinator.nextToken(),
+                backup = backup,
+                dispatcher = Dispatchers.Unconfined
+            )
+        }
+    }
+
+    private fun saveAdminReload(
+        coordinator: PasswordVaultLocalBackupCoordinator,
+        current: PasswordsUiState,
+        opcode: Int,
+        outcome: PasswordAdminOutcome,
+        reloadedState: PasswordsUiState,
+        reloadedOk: Boolean,
+        deviceName: String,
+        savedAt: String = fixtureTime
+    ): LocalBackupResult {
+        val backup = coordinator.prepareAdminReloadBackup(
+            current = current,
+            opcode = opcode,
+            outcome = outcome,
+            reloadedState = reloadedState,
+            reloadedOk = reloadedOk,
+            deviceName = deviceName,
+            savedAt = savedAt
+        ) ?: return LocalBackupResult.Skipped
+        return runBlocking {
+            coordinator.saveSerialized(
+                token = coordinator.nextToken(),
+                backup = backup,
+                dispatcher = Dispatchers.Unconfined
+            )
+        }
+    }
+
+    private fun saveState(
+        coordinator: PasswordVaultLocalBackupCoordinator,
+        state: PasswordsUiState,
+        deviceName: String,
+        savedAt: String = fixtureTime
+    ): LocalBackupResult {
+        val result = when (state) {
+            is PasswordsUiState.Empty -> VaultReadResult.Empty(state.meta)
+            is PasswordsUiState.Records -> VaultReadResult.Records(
+                state.meta,
+                state.records,
+                state.corruptNames
+            )
+            else -> return LocalBackupResult.Skipped
+        }
+        return saveRefresh(coordinator, result, deviceName, savedAt)
+    }
+
+    private fun loadStatus(
+        coordinator: PasswordVaultLocalBackupCoordinator,
+        token: Long = coordinator.currentToken()
+    ): LocalBackupStatus? {
+        return runBlocking {
+            coordinator.loadStatusForToken(
+                token = token,
+                dispatcher = Dispatchers.Unconfined
+            )
+        }
+    }
+
     @Test
     fun refreshAutoSaveSavesEmptyAndRecordsExactlyOncePerSuccess() {
         val store = TestLocalBackupStore()
@@ -78,22 +154,29 @@ class PasswordVaultLocalBackupCoordinatorTest {
             VaultReadResult.Cancelled("cancelled")
         )
         for (result in invalidResults) {
+            assertNull(
+                "result=$result",
+                coordinator.prepareRefreshBackup(result, "Keyboard", fixtureTime)
+            )
             assertEquals(
                 "result=$result",
                 LocalBackupResult.Skipped,
-                coordinator.saveAfterRefresh(result, "Keyboard", fixtureTime)
+                saveRefresh(coordinator, result, "Keyboard", fixtureTime)
             )
         }
         assertEquals(0, store.writes.size)
+        assertEquals(0L, coordinator.currentToken())
         assertNull(store.current)
 
-        val emptyResult = coordinator.saveAfterRefresh(
+        val emptyResult = saveRefresh(
+            coordinator,
             VaultReadResult.Empty(meta()),
             "Keyboard",
             fixtureTime
         )
         assertTrue(emptyResult is LocalBackupResult.Saved)
         assertEquals(1, store.writes.size)
+        assertEquals(1L, coordinator.currentToken())
         val emptyBackup = (emptyResult as LocalBackupResult.Saved).backup
         assertEquals(0, emptyBackup.recordCount)
         assertEquals("Keyboard", emptyBackup.deviceName)
@@ -108,7 +191,8 @@ class PasswordVaultLocalBackupCoordinatorTest {
             emptyBackup.payload
         )
 
-        val recordsResult = coordinator.saveAfterRefresh(
+        val recordsResult = saveRefresh(
+            coordinator,
             VaultReadResult.Records(
                 meta = meta(),
                 records = recordsState(2).records,
@@ -157,10 +241,11 @@ class PasswordVaultLocalBackupCoordinatorTest {
             assertEquals(
                 "state=$state",
                 LocalBackupResult.Skipped,
-                coordinator.saveNow(state, "Keyboard", fixtureTime)
+                saveState(coordinator, state, "Keyboard", fixtureTime)
             )
         }
         assertEquals(0, store.writes.size)
+        assertEquals(0L, coordinator.currentToken())
         assertNull(store.current)
         assertTrue(port.calls.isEmpty())
     }
@@ -173,7 +258,8 @@ class PasswordVaultLocalBackupCoordinatorTest {
         val current = PasswordsUiState.Records(meta(), recordsState(1).records, emptyList())
         val okAdd = completed(PasswordAdminOpcodes.ADD, PasswordAdminStatus.OK)
 
-        val saved = coordinator.saveAfterAdminReload(
+        val saved = saveAdminReload(
+            coordinator,
             current = current,
             opcode = PasswordAdminOpcodes.ADD,
             outcome = okAdd,
@@ -184,10 +270,12 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
         assertTrue(saved is LocalBackupResult.Saved)
         assertEquals(1, store.writes.size)
+        assertEquals(1L, coordinator.currentToken())
         assertEquals(2, store.current!!.recordCount)
 
         val beforeFailedReload = store.current
-        val failedReload = coordinator.saveAfterAdminReload(
+        val failedReload = saveAdminReload(
+            coordinator,
             current = recordsState(2),
             opcode = PasswordAdminOpcodes.UPDATE,
             outcome = completed(PasswordAdminOpcodes.UPDATE, PasswordAdminStatus.OK),
@@ -199,8 +287,10 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals(LocalBackupResult.Skipped, failedReload)
         assertEquals(beforeFailedReload, store.current)
         assertEquals(1, store.writes.size)
+        assertEquals(1L, coordinator.currentToken())
 
-        val failedReloadWithValidState = coordinator.saveAfterAdminReload(
+        val failedReloadWithValidState = saveAdminReload(
+            coordinator,
             current = recordsState(2),
             opcode = PasswordAdminOpcodes.ADD,
             outcome = okAdd,
@@ -211,9 +301,11 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
         assertEquals(LocalBackupResult.Skipped, failedReloadWithValidState)
         assertEquals(1, store.writes.size)
+        assertEquals(1L, coordinator.currentToken())
 
         // Non-reloadable outcomes do not save even if the current state is valid.
-        val badAuth = coordinator.saveAfterAdminReload(
+        val badAuth = saveAdminReload(
+            coordinator,
             current = recordsState(2),
             opcode = PasswordAdminOpcodes.ADD,
             outcome = completed(PasswordAdminOpcodes.ADD, PasswordAdminStatus.BAD_AUTH),
@@ -224,9 +316,11 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
         assertEquals(LocalBackupResult.Skipped, badAuth)
         assertEquals(1, store.writes.size)
+        assertEquals(1L, coordinator.currentToken())
 
         // SETUP ALREADY_INITIALIZED reloads and saves the reloaded valid state.
-        val setupReload = coordinator.saveAfterAdminReload(
+        val setupReload = saveAdminReload(
+            coordinator,
             current = PasswordsUiState.Uninitialized,
             opcode = PasswordAdminOpcodes.SETUP,
             outcome = completed(
@@ -240,11 +334,13 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
         assertTrue(setupReload is LocalBackupResult.Saved)
         assertEquals(2, store.writes.size)
+        assertEquals(2L, coordinator.currentToken())
         assertEquals(0, store.current!!.recordCount)
         assertEquals("2026-12-26T13:14:19Z", store.current!!.savedAt)
 
         // Uninitialized reload is a valid read but not a snapshot-worthy state.
-        val uninitializedReload = coordinator.saveAfterAdminReload(
+        val uninitializedReload = saveAdminReload(
+            coordinator,
             current = PasswordsUiState.Empty(meta()),
             opcode = PasswordAdminOpcodes.ADD,
             outcome = okAdd,
@@ -255,6 +351,7 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
         assertEquals(LocalBackupResult.Skipped, uninitializedReload)
         assertEquals(2, store.writes.size)
+        assertEquals(2L, coordinator.currentToken())
 
         assertTrue(port.calls.isEmpty())
     }
@@ -263,9 +360,10 @@ class PasswordVaultLocalBackupCoordinatorTest {
     fun explicitExportUsesSharedBuilderAndDoesNotAlterLocalSnapshot() {
         val store = TestLocalBackupStore()
         val port = RecordingExportPort()
-        val coordinator = coordinator(store, port)
+        val coordinator = coordinator(store)
         val state = recordsState(2)
-        val saved = coordinator.saveAfterRefresh(
+        val saved = saveRefresh(
+            coordinator,
             VaultReadResult.Records(meta(), state.records, state.corruptNames),
             "Keyboard",
             fixtureTime
@@ -294,6 +392,7 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals(writeCountBefore, store.writes.size)
 
         val invalidState = PasswordsUiState.Error("bad")
+        assertFalse(coordinator.canExport(invalidState))
         assertFalse(
             coordinator.exportExplicit(
                 state = invalidState,
@@ -305,18 +404,30 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
         assertEquals(1, port.calls.size)
 
-        // Explicit export with no port configured returns false and touches nothing.
-        assertFalse(
-            coordinator(
-                store,
-                port = null
-            ).exportExplicit(
+        // Failing export port propagates to the production caller, which logs
+        // only the exception class and keeps the local snapshot untouched.
+        val exportSecret = "ExportSecret_31"
+        val failingPort = ExplicitBackupExportPort { _, _ ->
+            throw IOException("export failed secret:$exportSecret")
+        }
+        var failure: IOException? = null
+        try {
+            coordinator.exportExplicit(
                 state = state,
                 deviceName = "Keyboard",
                 fileName = "backup.json",
-                exportedAt = fixtureTime
+                exportedAt = fixtureTime,
+                port = failingPort
             )
-        )
+            fail("Expected export failure")
+        } catch (e: IOException) {
+            failure = e
+        }
+        assertNotNull(failure)
+        assertEquals("IOException", failure!!.javaClass.simpleName)
+        val logMessage = LocalBackupFailureLog.exportMessage(failure.javaClass.simpleName)
+        assertTrue(logMessage.contains("IOException"))
+        assertFalse(logMessage.contains(exportSecret))
         assertEquals(snapshotBefore, store.current)
         assertEquals(writeCountBefore, store.writes.size)
     }
@@ -325,8 +436,9 @@ class PasswordVaultLocalBackupCoordinatorTest {
     fun saveFailurePreservesPreviousSnapshotStatusAndPreviousSavedInfo() {
         val store = TestLocalBackupStore()
         val coordinator = coordinator(store)
-        val savedA = coordinator.saveNow(
-            PasswordsUiState.Empty(meta()),
+        val savedA = saveRefresh(
+            coordinator,
+            VaultReadResult.Empty(meta()),
             "DeviceOne",
             "2026-12-26T13:14:15Z"
         ) as LocalBackupResult.Saved
@@ -336,9 +448,15 @@ class PasswordVaultLocalBackupCoordinatorTest {
             statusA
         )
 
-        store.failWrite = IOException("injected failure with secret LocalPass9876!")
-        val failedResult = coordinator.saveNow(
-            recordsState(2),
+        val errorSentinel = "ErrorSecret_42"
+        store.failWrite = IOException("injected failure secret:$errorSentinel")
+        val failedResult = saveRefresh(
+            coordinator,
+            VaultReadResult.Records(
+                meta = meta(),
+                records = recordsState(2).records,
+                corruptNames = emptyList()
+            ),
             "DeviceTwo",
             "2026-12-26T13:14:16Z"
         )
@@ -347,7 +465,10 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals("IOException", failed.errorClassName)
         assertEquals(savedA.backup, failed.previous)
         assertEquals(savedA.backup, store.current)
-        assertFalse(failed.toString().contains("LocalPass9876!"))
+        assertFalse(failed.toString().contains(errorSentinel))
+        val failureLog = LocalBackupFailureLog.message(failed)
+        assertEquals("Local password backup failed: IOException", failureLog)
+        assertFalse(failureLog.contains(errorSentinel))
 
         val failedStatus = LocalBackupStatusReducer.apply(statusA, failed)
         assertEquals(
@@ -362,12 +483,14 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals("Local backup failed; previous backup kept", text.message)
         assertTrue(text.lastSavedMessage!!.contains("0 records"))
         assertTrue(text.lastSavedMessage!!.contains("2026-12-26T13:14:15Z"))
-        assertFalse(text.toString().contains("LocalPass9876!"))
+        assertFalse(text.toString().contains(errorSentinel))
+        assertFalse(failedStatus.toString().contains(errorSentinel))
 
         // Subsequent success replaces the failure status normally.
         store.failWrite = null
-        val savedB = coordinator.saveNow(
-            recordsState(1),
+        val savedB = saveRefresh(
+            coordinator,
+            VaultReadResult.Records(meta(), recordsState(1).records, emptyList()),
             "DeviceTwo",
             "2026-12-26T13:14:17Z"
         )
@@ -384,16 +507,22 @@ class PasswordVaultLocalBackupCoordinatorTest {
         val store = GatedLocalBackupStore()
         store.gateFirstWrite = true
         val coordinator = coordinator(store)
-        val stateA = recordsState(1)
-        val stateB = recordsState(2)
+        val backupA = coordinator.prepareRefreshBackup(
+            VaultReadResult.Records(meta(), recordsState(1).records, emptyList()),
+            "Keyboard",
+            "2026-12-26T13:14:15Z"
+        )!!
+        val backupB = coordinator.prepareRefreshBackup(
+            VaultReadResult.Records(meta(), recordsState(2).records, emptyList()),
+            "Keyboard",
+            "2026-12-26T13:14:16Z"
+        )!!
 
         val tokenA = coordinator.nextToken()
         val jobA = async(Dispatchers.Default) {
             coordinator.saveSerialized(
                 token = tokenA,
-                state = stateA,
-                deviceName = "Keyboard",
-                savedAt = "2026-12-26T13:14:15Z",
+                backup = backupA,
                 dispatcher = Dispatchers.Default
             )
         }
@@ -402,9 +531,7 @@ class PasswordVaultLocalBackupCoordinatorTest {
         val jobB = async(Dispatchers.Default) {
             coordinator.saveSerialized(
                 token = tokenB,
-                state = stateB,
-                deviceName = "Keyboard",
-                savedAt = "2026-12-26T13:14:16Z",
+                backup = backupB,
                 dispatcher = Dispatchers.Default
             )
         }
@@ -424,16 +551,12 @@ class PasswordVaultLocalBackupCoordinatorTest {
         val newToken = freshCoordinator.nextToken()
         val newResult = freshCoordinator.saveSerialized(
             token = newToken,
-            state = stateB,
-            deviceName = "Keyboard",
-            savedAt = "2026-12-26T13:14:16Z",
+            backup = backupB,
             dispatcher = Dispatchers.Unconfined
         )
         val staleResult = freshCoordinator.saveSerialized(
             token = oldToken,
-            state = stateA,
-            deviceName = "Keyboard",
-            savedAt = "2026-12-26T13:14:15Z",
+            backup = backupA,
             dispatcher = Dispatchers.Unconfined
         )
         assertTrue(newResult is LocalBackupResult.Saved)
@@ -446,17 +569,13 @@ class PasswordVaultLocalBackupCoordinatorTest {
         val failCoordinator = coordinator(failStore)
         failCoordinator.saveSerialized(
             token = failCoordinator.nextToken(),
-            state = stateA,
-            deviceName = "Keyboard",
-            savedAt = "2026-12-26T13:14:15Z",
+            backup = backupA,
             dispatcher = Dispatchers.Unconfined
         )
-        failStore.failWrite = IOException("injected")
+        failStore.failWrite = IOException("injected failure secret:ErrorSecret_42")
         val failed = failCoordinator.saveSerialized(
             token = failCoordinator.nextToken(),
-            state = stateB,
-            deviceName = "Keyboard",
-            savedAt = "2026-12-26T13:14:16Z",
+            backup = backupB,
             dispatcher = Dispatchers.Unconfined
         )
         assertTrue(failed is LocalBackupResult.Failed)
@@ -465,7 +584,118 @@ class PasswordVaultLocalBackupCoordinatorTest {
     }
 
     @Test
-    fun statusFormattingAndPersistentStatusLoad() {
+    fun repeatedFailureWithoutPreviousReadPreservesLastSaved() {
+        val savedA = LocalBackupStatus.Saved("2026-12-26T13:14:15Z", 3, "Keyboard")
+        val failWithoutPrevious = LocalBackupResult.Failed("IOException", null)
+
+        val first = LocalBackupStatusReducer.apply(savedA, failWithoutPrevious)
+        assertTrue(first is LocalBackupStatus.Failed)
+        val firstFailed = first as LocalBackupStatus.Failed
+        assertEquals("Local backup failed; previous backup kept", firstFailed.message)
+        assertEquals(savedA, firstFailed.lastSaved)
+
+        val second = LocalBackupStatusReducer.apply(first, failWithoutPrevious)
+        assertEquals(first, second)
+
+        assertEquals(
+            LocalBackupStatus.Failed("Local backup failed", null),
+            LocalBackupStatusReducer.apply(LocalBackupStatus.None, failWithoutPrevious)
+        )
+        assertEquals(
+            LocalBackupStatus.Failed("Local backup failed", null),
+            LocalBackupStatusReducer.apply(
+                LocalBackupStatus.Failed("Local backup unavailable", null),
+                failWithoutPrevious
+            )
+        )
+
+        val store = TestLocalBackupStore()
+        val coordinator = coordinator(store)
+        val backupB = coordinator.prepareRefreshBackup(
+            VaultReadResult.Empty(meta()),
+            "DeviceB",
+            fixtureTime
+        )!!
+        val withPrevious = LocalBackupResult.Failed("IOException", backupB)
+        assertEquals(
+            LocalBackupStatus.Failed(
+                "Local backup failed; previous backup kept",
+                LocalBackupStatus.Saved(fixtureTime, 0, "DeviceB")
+            ),
+            LocalBackupStatusReducer.apply(savedA, withPrevious)
+        )
+    }
+
+    @Test
+    fun statusLoadIsGuardedAgainstNewerSavesAndFailureKeepsPreviousInfo() = runBlocking {
+        val store = TestLocalBackupStore()
+        val coordinator = coordinator(store)
+        val backupA = coordinator.prepareRefreshBackup(
+            VaultReadResult.Empty(meta()),
+            "DeviceOne",
+            fixtureTime
+        )!!
+        coordinator.saveSerialized(
+            token = coordinator.nextToken(),
+            backup = backupA,
+            dispatcher = Dispatchers.Unconfined
+        )
+
+        val loadToken = coordinator.currentToken()
+        store.gateNextRead = true
+        val loadJob = async(Dispatchers.Default) {
+            coordinator.loadStatusForToken(loadToken, Dispatchers.Default)
+        }
+        assertTrue("load read did not start", store.readEntered.await(5, TimeUnit.SECONDS))
+        val saveToken = coordinator.nextToken() // newer save requested while load is in flight
+        store.releaseRead.countDown()
+        assertNull(loadJob.await())
+
+        val backupB = coordinator.prepareRefreshBackup(
+            VaultReadResult.Records(
+                meta = meta(),
+                records = recordsState(2).records,
+                corruptNames = emptyList()
+            ),
+            "DeviceTwo",
+            "2026-12-26T13:14:16Z"
+        )!!
+        val savedB = coordinator.saveSerialized(
+            token = saveToken,
+            backup = backupB,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(savedB is LocalBackupResult.Saved)
+        assertEquals(
+            LocalBackupStatus.Saved("2026-12-26T13:14:16Z", 2, "DeviceTwo"),
+            coordinator.loadStatusForToken(coordinator.currentToken(), Dispatchers.Unconfined)
+        )
+
+        // Failure before the initial load completes supplies previous snapshot info.
+        store.failWrite = IOException("secret:ErrorSecret_42")
+        val failToken = coordinator.nextToken()
+        val backupC = coordinator.prepareRefreshBackup(
+            VaultReadResult.Empty(meta()),
+            "DeviceThree",
+            "2026-12-26T13:14:17Z"
+        )!!
+        val failed = coordinator.saveSerialized(
+            token = failToken,
+            backup = backupC,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(failed is LocalBackupResult.Failed)
+        assertEquals(
+            LocalBackupStatus.Failed(
+                "Local backup failed; previous backup kept",
+                LocalBackupStatus.Saved("2026-12-26T13:14:16Z", 2, "DeviceTwo")
+            ),
+            LocalBackupStatusReducer.apply(LocalBackupStatus.None, failed)
+        )
+    }
+
+    @Test
+    fun statusFormattingAndPersistentStatusLoad() = runBlocking {
         assertEquals(
             LocalBackupStatusText("No local backup yet"),
             LocalBackupStatusFormatter.format(LocalBackupStatus.None)
@@ -493,17 +723,33 @@ class PasswordVaultLocalBackupCoordinatorTest {
 
         val store = TestLocalBackupStore()
         val coordinator = coordinator(store)
-        assertEquals(LocalBackupStatus.None, coordinator.loadStatus())
-        coordinator.saveNow(recordsState(2), "Keyboard", fixtureTime)
+        assertEquals(
+            LocalBackupStatus.None,
+            coordinator.loadStatusForToken(coordinator.currentToken(), Dispatchers.Unconfined)
+        )
+        val backup = coordinator.prepareRefreshBackup(
+            VaultReadResult.Records(meta(), recordsState(2).records, emptyList()),
+            "Keyboard",
+            fixtureTime
+        )!!
+        coordinator.saveSerialized(
+            token = coordinator.nextToken(),
+            backup = backup,
+            dispatcher = Dispatchers.Unconfined
+        )
         assertEquals(
             LocalBackupStatus.Saved(fixtureTime, 2, "Keyboard"),
-            coordinator.loadStatus()
+            coordinator.loadStatusForToken(coordinator.currentToken(), Dispatchers.Unconfined)
         )
+        val staleToken = coordinator.currentToken()
+        coordinator.nextToken()
+        assertNull(coordinator.loadStatusForToken(staleToken, Dispatchers.Unconfined))
+
         store.current = null
         store.corruptRead = true
         assertEquals(
             LocalBackupStatus.Failed("Local backup unavailable", null),
-            coordinator.loadStatus()
+            coordinator.loadStatusForToken(coordinator.currentToken(), Dispatchers.Unconfined)
         )
 
         val current = LocalBackupStatus.Saved(fixtureTime, 2, "Keyboard")
@@ -511,9 +757,14 @@ class PasswordVaultLocalBackupCoordinatorTest {
     }
 
     private class TestLocalBackupStore : LocalBackupStore {
+        @Volatile
         var current: LocalVaultBackup? = null
         var failWrite: Exception? = null
         var corruptRead: Boolean = false
+        @Volatile
+        var gateNextRead: Boolean = false
+        val readEntered = CountDownLatch(1)
+        val releaseRead = CountDownLatch(1)
         val writes = mutableListOf<LocalVaultBackup>()
 
         override fun write(backup: LocalVaultBackup) {
@@ -523,6 +774,11 @@ class PasswordVaultLocalBackupCoordinatorTest {
         }
 
         override fun read(): LocalBackupReadResult {
+            if (gateNextRead) {
+                gateNextRead = false
+                readEntered.countDown()
+                releaseRead.await(5, TimeUnit.SECONDS)
+            }
             if (corruptRead) return LocalBackupReadResult.Corrupt("corrupt snapshot")
             val snapshot = current ?: return LocalBackupReadResult.Missing
             return LocalBackupReadResult.Loaded(snapshot)

@@ -72,7 +72,9 @@ object LocalBackupStatusReducer {
             LocalBackupResult.Skipped -> current
             is LocalBackupResult.Saved -> result.backup.toSavedStatus()
             is LocalBackupResult.Failed -> {
-                val lastSaved = result.previous?.toSavedStatus() ?: (current as? LocalBackupStatus.Saved)
+                val lastSaved = result.previous?.toSavedStatus()
+                    ?: (current as? LocalBackupStatus.Saved)
+                    ?: (current as? LocalBackupStatus.Failed)?.lastSaved
                 LocalBackupStatus.Failed(
                     message = if (lastSaved != null) {
                         "Local backup failed; previous backup kept"
@@ -203,7 +205,7 @@ object LocalBackupEnvelopeJson {
     }
 }
 
-private sealed interface BackupJsonValue {
+internal sealed interface BackupJsonValue {
     data class JsonObject(val fields: Map<String, BackupJsonValue>) : BackupJsonValue
     data class JsonArray(val items: List<BackupJsonValue>) : BackupJsonValue
     data class JsonString(val value: String) : BackupJsonValue
@@ -212,7 +214,7 @@ private sealed interface BackupJsonValue {
     data object JsonNull : BackupJsonValue
 }
 
-private class BackupJsonParser(private val text: String) {
+internal class BackupJsonParser(private val text: String) {
     private var pos = 0
     private var depth = 0
 
@@ -445,12 +447,15 @@ interface LocalBackupStore {
 }
 
 /**
- * App-private single-snapshot store. Writes go to a temp file in the same
- * directory, are flushed/fsynced, then atomically renamed over the target, so
- * a failed write never touches the previous valid snapshot.
+ * App-private single-snapshot store under `<filesDir>/vault-backup/`. The
+ * dedicated subdirectory is excluded from Android Auto Backup and device
+ * transfer (see backup_rules.xml / data_extraction_rules.xml); temp files
+ * live in the same directory so rename is atomic on the same filesystem.
+ * Writes go to a temp file, are flushed/fsynced, then atomically renamed over
+ * the target, so a failed write never touches the previous valid snapshot.
  */
 class PasswordBackupLocalStore(
-    private val rootDir: File,
+    private val filesDir: File,
     private val fileName: String = DEFAULT_FILE_NAME,
     private val fileOps: LocalBackupFileOps = DefaultLocalBackupFileOps
 ) : LocalBackupStore {
@@ -464,14 +469,17 @@ class PasswordBackupLocalStore(
         ) { "Invalid local backup file name" }
     }
 
+    val backupDirectory: File
+        get() = File(filesDir, BACKUP_DIR_NAME)
+
     val snapshotFile: File
-        get() = File(rootDir, fileName)
+        get() = File(backupDirectory, fileName)
 
     override fun write(backup: LocalVaultBackup) {
         val bytes = LocalBackupEnvelopeJson.encode(backup).toByteArray(Charsets.UTF_8)
-        fileOps.ensureDirectory(rootDir)
+        fileOps.ensureDirectory(backupDirectory)
         val temp = try {
-            File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, rootDir)
+            File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, backupDirectory)
         } catch (e: IOException) {
             throw IOException("Unable to create local backup temp file", e)
         }
@@ -510,7 +518,8 @@ class PasswordBackupLocalStore(
     }
 
     companion object {
-        const val DEFAULT_FILE_NAME = "vault-local-backup.json"
+        const val BACKUP_DIR_NAME = "vault-backup"
+        const val DEFAULT_FILE_NAME = "latest.json"
         private const val TEMP_PREFIX = "vault-local-backup-"
         private const val TEMP_SUFFIX = ".tmp"
     }

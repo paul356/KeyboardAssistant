@@ -149,8 +149,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Load saved layouts
         loadSavedLayouts()
 
-        // Load last local encrypted backup status (app-private snapshot)
-        _localBackupStatus.value = localBackupCoordinator.loadStatus()
+        // Load last local encrypted backup status off the main thread; only
+        // apply it if no newer save has been requested since the load started.
+        val localBackupLoadToken = localBackupCoordinator.currentToken()
+        viewModelScope.launch {
+            val loadedStatus = localBackupCoordinator.loadStatusForToken(localBackupLoadToken)
+            if (loadedStatus != null &&
+                localBackupCoordinator.isLatestToken(localBackupLoadToken)
+            ) {
+                _localBackupStatus.value = loadedStatus
+            }
+        }
 
         // Observe BLE connection state
         viewModelScope.launch {
@@ -1248,7 +1257,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _passwordManagementState.value =
                     PasswordManagementReducer.onRefreshCompleted(_passwordManagementState.value)
             }
-            scheduleLocalVaultBackup(nextState)
+            localBackupCoordinator.prepareRefreshBackup(
+                result = result,
+                deviceName = passwordBackupDeviceName()
+            )?.let { scheduleLocalVaultBackup(it) }
         }
     }
 
@@ -1532,7 +1544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         generation: Int
     ) {
         var reloadedOk = true
-        var reloadedNextState: PasswordsUiState? = null
+        var pendingLocalBackup: LocalVaultBackup? = null
         val requiresReload = outcome is PasswordAdminOutcome.Completed &&
             PasswordManagementPolicy.requiresReload(opcode, outcome.result.status)
         if (requiresReload) {
@@ -1544,19 +1556,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 VaultReadResult.Error("Password vault read failed: ${e.javaClass.simpleName}")
             }
             if (generation != passwordAdminGeneration) return
+            val currentBefore = _passwordsState.value
             val reloadedState = PasswordVaultStateReducer.fromVaultResult(result)
             val nextState = PasswordManagementFlow.nextVaultState(
-                current = _passwordsState.value,
+                current = currentBefore,
                 opcode = opcode,
                 outcome = outcome,
                 reloadedState = reloadedState
             )
             _passwordsState.value = nextState
-            reloadedNextState = nextState
             _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
             reloadedOk = result is VaultReadResult.Uninitialized ||
                 result is VaultReadResult.Empty ||
                 result is VaultReadResult.Records
+            pendingLocalBackup = localBackupCoordinator.prepareAdminReloadBackup(
+                current = currentBefore,
+                opcode = opcode,
+                outcome = outcome,
+                reloadedState = reloadedState,
+                reloadedOk = reloadedOk,
+                deviceName = passwordBackupDeviceName()
+            )
         }
         if (generation != passwordAdminGeneration) return
         _passwordManagementState.value = PasswordManagementReducer.onOutcome(
@@ -1566,13 +1586,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reloadedOk = reloadedOk
         )
         passwordAdminJob = null
-        val nextState = reloadedNextState
-        if (requiresReload &&
-            nextState != null &&
-            PasswordVaultLocalBackupPolicy.isEligibleAfterAdminReload(reloadedOk, nextState)
-        ) {
-            scheduleLocalVaultBackup(nextState)
-        }
+        pendingLocalBackup?.let { scheduleLocalVaultBackup(it) }
     }
 
     /**
@@ -1591,22 +1605,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val state = _passwordsState.value
         val deviceName = passwordBackupDeviceName()
-        val payload = localBackupCoordinator.buildPayload(
-            state = state,
-            deviceName = deviceName,
-            exportedAt = PasswordBackupExport.exportTimestamp()
-        )
-        if (payload == null) {
+        if (!localBackupCoordinator.canExport(state)) {
             showUserMessage("Password backup is not available")
             return
         }
         if (_passwordsExporting.value) {
             return
         }
+        val exportedAt = localBackupCoordinator.currentTimestamp()
         _passwordsExporting.value = true
         viewModelScope.launch {
             val success = try {
-                withContext(Dispatchers.IO) {
+                val exportPort = ExplicitBackupExportPort { payload, _ ->
                     val stream = getApplication<Application>().contentResolver
                         .openOutputStream(uri, "wt")
                         ?: throw IOException("Unable to open output stream")
@@ -1614,11 +1624,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         output.write(payload.toByteArray(Charsets.UTF_8))
                     }
                 }
-                true
+                withContext(Dispatchers.IO) {
+                    localBackupCoordinator.exportExplicit(
+                        state = state,
+                        deviceName = deviceName,
+                        fileName = fileName,
+                        exportedAt = exportedAt,
+                        port = exportPort
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Password backup export failed: ${e.javaClass.simpleName}")
+                Log.e(TAG, LocalBackupFailureLog.exportMessage(e.javaClass.simpleName))
                 false
             } finally {
                 _passwordsExporting.value = false
@@ -1643,22 +1661,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * update. Never uses SAF/ContentResolver and never blocks vault controls;
      * failures keep the previous snapshot and surface non-blocking status.
      */
-    private fun scheduleLocalVaultBackup(state: PasswordsUiState) {
-        if (!PasswordVaultLocalBackupPolicy.isEligible(state)) {
-            return
-        }
-        val deviceName = passwordBackupDeviceName()
-        val savedAt = PasswordBackupExport.exportTimestamp()
+    private fun scheduleLocalVaultBackup(backup: LocalVaultBackup) {
         val token = localBackupCoordinator.nextToken()
         viewModelScope.launch {
             val result = localBackupCoordinator.saveSerialized(
                 token = token,
-                state = state,
-                deviceName = deviceName,
-                savedAt = savedAt
+                backup = backup
             )
             if (result is LocalBackupResult.Failed) {
-                Log.w(TAG, "Local password backup failed: ${result.errorClassName}")
+                Log.w(TAG, LocalBackupFailureLog.message(result))
             }
             if (localBackupCoordinator.isLatestToken(token)) {
                 _localBackupStatus.value =
