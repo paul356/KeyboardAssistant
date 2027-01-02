@@ -510,23 +510,6 @@ class PasswordManagementStateTest {
         assertTrue(PasswordManagementGating.canRefresh(records, idle))
         assertFalse(PasswordManagementGating.canRefresh(records, PasswordManagementUiState(busy = true)))
         assertFalse(PasswordManagementGating.canRefresh(PasswordsUiState.Disconnected("x"), idle))
-
-        assertTrue(PasswordManagementGating.canExport(records, idle, isExporting = false))
-        assertFalse(PasswordManagementGating.canExport(records, idle, isExporting = true))
-        assertFalse(
-            PasswordManagementGating.canExport(
-                records,
-                PasswordManagementUiState(requiresRefresh = true),
-                isExporting = false
-            )
-        )
-        assertFalse(
-            PasswordManagementGating.canExport(
-                PasswordsUiState.Uninitialized,
-                idle,
-                isExporting = false
-            )
-        )
     }
 
     @Test

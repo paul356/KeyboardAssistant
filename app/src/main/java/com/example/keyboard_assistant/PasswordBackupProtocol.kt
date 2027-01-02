@@ -9,6 +9,18 @@ import java.io.ByteArrayOutputStream
  * Errors produced while talking to the keyboard's password backup characteristics.
  * The [transient] flag controls whether the client may retry the operation.
  */
+sealed interface VaultRevisionResult {
+    data class Supported(val revision: ULong) : VaultRevisionResult
+    data object Unsupported : VaultRevisionResult
+    data class Error(val message: String) : VaultRevisionResult
+    data class Cancelled(val message: String) : VaultRevisionResult
+}
+
+/** Injectable reader for the current keyboard vault revision (kind 3). */
+interface VaultRevisionReader {
+    suspend fun readRevision(): VaultRevisionResult
+}
+
 sealed class PasswordBackupException(
     message: String,
     val transient: Boolean = false
@@ -64,13 +76,14 @@ object PasswordBackupSelectCodec {
     const val KIND_META = 0
     const val KIND_NAME_LIST = 1
     const val KIND_RECORD = 2
+    const val KIND_REVISION = 3
     const val MAX_FRAME_LENGTH = 19
 
     fun encode(kind: Int, offset: Int, name: String? = null): ByteArray {
-        require(kind in KIND_META..KIND_RECORD) { "Invalid select kind: $kind" }
+        require(kind in KIND_META..KIND_REVISION) { "Invalid select kind: $kind" }
         require(offset in 0..0xFFFF) { "Invalid select offset: $offset" }
         val nameBytes: ByteArray = when (kind) {
-            KIND_META, KIND_NAME_LIST -> {
+            KIND_META, KIND_NAME_LIST, KIND_REVISION -> {
                 require(name == null || name.isEmpty()) {
                     "Select kind $kind does not take a name"
                 }
@@ -276,6 +289,96 @@ class PasswordBackupClient(
             }
         }
         return output.toByteArray()
+    }
+
+    /**
+     * Reads the current vault revision via kind 3 (8-byte unsigned little-endian
+     * payload). Callers must only use this after the vault metadata was read as
+     * initialized; an uninitialized vault takes the no-vault path instead.
+     *
+     * Only genuine protocol-level unsupported responses map to Unsupported:
+     * explicitly rejected kind-3 select writes with an allow-listed
+     * request-not-supported GATT status (0x06), app-level Unsupported,
+     * missing/wrong-length payloads and malformed/oversized bounded reads.
+     * Timeouts, authentication/encryption/permission failures, write-not-permitted,
+     * in-flight/start/drain failures and all other transport errors map to Error
+     * so callers can retry instead of treating them as old firmware.
+     */
+    suspend fun readVaultRevision(): VaultRevisionResult {
+        return try {
+            val bytes = readRevisionBlob()
+            val revision = VaultRevisionCodec.decodeUInt64LE(bytes)
+                ?: return VaultRevisionResult.Unsupported
+            VaultRevisionResult.Supported(revision)
+        } catch (e: PasswordBackupException.Unsupported) {
+            VaultRevisionResult.Unsupported
+        } catch (e: PasswordBackupException.OversizedBlob) {
+            VaultRevisionResult.Unsupported
+        } catch (e: PasswordBackupException.MalformedData) {
+            VaultRevisionResult.Unsupported
+        } catch (e: PasswordBackupException.Disconnected) {
+            VaultRevisionResult.Error(e.message ?: "Keyboard is not connected")
+        } catch (e: PasswordBackupException.Cancelled) {
+            VaultRevisionResult.Cancelled(e.message ?: "Password operation cancelled")
+        } catch (e: PasswordBackupException) {
+            VaultRevisionResult.Error(e.message ?: "Password vault revision read failed")
+        } catch (e: CancellationException) {
+            throw e
+        }
+    }
+
+    private suspend fun readRevisionBlob(): ByteArray {
+        val output = ByteArrayOutputStream()
+        var offset = 0
+        var iterations = 0
+        val maxIterations = 8 + 4
+        while (true) {
+            iterations++
+            if (iterations > maxIterations) {
+                throw PasswordBackupException.MalformedData(
+                    "Blob kind=${PasswordBackupSelectCodec.KIND_REVISION} exceeded chunk limit"
+                )
+            }
+            val chunk = retrying(
+                "select/read kind=${PasswordBackupSelectCodec.KIND_REVISION} offset=$offset"
+            ) {
+                try {
+                    transport.writeSelect(
+                        PasswordBackupSelectCodec.KIND_REVISION,
+                        offset,
+                        null
+                    )
+                } catch (e: PasswordBackupException.TransportFailure) {
+                    if (e.status in PROTOCOL_NOT_SUPPORTED_GATT_STATUSES) {
+                        throw PasswordBackupException.Unsupported(
+                            "Firmware does not support vault revision selection"
+                        )
+                    }
+                    throw e
+                }
+                transport.readData()
+            }
+            if (chunk.isEmpty()) break
+            if (chunk.size > 8 - output.size()) {
+                throw PasswordBackupException.OversizedBlob(
+                    "Blob kind=${PasswordBackupSelectCodec.KIND_REVISION} exceeds 8 bytes"
+                )
+            }
+            output.write(chunk)
+            offset += chunk.size
+            if (offset > 0xFFFF) {
+                throw PasswordBackupException.OversizedBlob(
+                    "Blob kind=${PasswordBackupSelectCodec.KIND_REVISION} offset overflow"
+                )
+            }
+        }
+        return output.toByteArray()
+    }
+
+    companion object {
+        // GATT 0x06 REQUEST_NOT_SUPPORTED is the only allow-listed status that
+        // proves the keyboard rejected the kind-3 select at the protocol level.
+        private val PROTOCOL_NOT_SUPPORTED_GATT_STATUSES = setOf(0x06)
     }
 
     private fun looksLikeLegacyVaultBlob(bytes: ByteArray): Boolean {

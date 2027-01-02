@@ -15,6 +15,7 @@ private class FakePasswordBackupTransport(
     private val metaBlob: ByteArray = ByteArray(0),
     private val nameList: ByteArray = ByteArray(0),
     private val records: Map<String, ByteArray> = emptyMap(),
+    private val revisionBlob: ByteArray? = null,
     private val chunkSize: Int = 16,
     private val missing: Boolean = false,
     val selectFailures: ArrayDeque<PasswordBackupException> = ArrayDeque(),
@@ -38,6 +39,7 @@ private class FakePasswordBackupTransport(
             PasswordBackupSelectCodec.KIND_META -> metaBlob
             PasswordBackupSelectCodec.KIND_NAME_LIST -> nameList
             PasswordBackupSelectCodec.KIND_RECORD -> records[name ?: ""] ?: ByteArray(0)
+            PasswordBackupSelectCodec.KIND_REVISION -> revisionBlob ?: ByteArray(0)
             else -> ByteArray(0)
         }
         currentOffset = offset
@@ -585,5 +587,188 @@ class PasswordBackupClientTest {
         assertEquals(1, recordCancelled.selectHistory.count {
             it.kind == PasswordBackupSelectCodec.KIND_RECORD
         })
+    }
+
+    @Test
+    fun revisionReadsKind3EightByteLittleEndianViaBoundedSelectRead() = runBlocking {
+        val values = listOf(
+            0UL to ByteArray(8),
+            1UL to byteArrayOf(1, 0, 0, 0, 0, 0, 0, 0),
+            0x0102030405060708UL to byteArrayOf(8, 7, 6, 5, 4, 3, 2, 1),
+            ULong.MAX_VALUE to ByteArray(8) { 0xFF.toByte() }
+        )
+        for ((value, expectedBytes) in values) {
+            assertArrayEquals(expectedBytes, VaultRevisionCodec.encodeUInt64LE(value))
+            assertEquals(value, VaultRevisionCodec.decodeUInt64LE(expectedBytes))
+            for (chunkSize in listOf(1, 8, 16)) {
+                val transport = FakePasswordBackupTransport(
+                    revisionBlob = expectedBytes,
+                    chunkSize = chunkSize
+                )
+                val result = PasswordBackupClient(transport, maxRetries = 1).readVaultRevision()
+                assertEquals("chunk=$chunkSize value=$value", VaultRevisionResult.Supported(value), result)
+                assertTrue(
+                    "Only kind 3 may be read",
+                    transport.selectHistory.all { it.kind == PasswordBackupSelectCodec.KIND_REVISION }
+                )
+                assertEquals(PasswordBackupSelectCodec.KIND_REVISION, transport.selectPayloadHistory[0][0].toInt())
+                assertArrayEquals(byteArrayOf(3, 0, 0, 0), transport.selectPayloadHistory[0])
+                assertTrue(transport.readDataCalls >= 1)
+            }
+        }
+    }
+
+    @Test
+    fun revisionProtocolUnsupportedCasesMapToUnsupported() = runBlocking {
+        // Missing kind 3 (firmware returns an empty read) must not fall back to
+        // timestamps, metadata, record data or any cached guess.
+        val missingTransport = FakePasswordBackupTransport(
+            metaBlob = buildMetaBytes(iterations = 424242L),
+            nameList = buildNameListBytes(listOf("Alice")),
+            records = mapOf("Alice" to buildRecordBytes(name = "Alice"))
+        )
+        val missing = PasswordBackupClient(missingTransport, maxRetries = 0).readVaultRevision()
+        assertEquals(VaultRevisionResult.Unsupported, missing)
+        assertTrue(
+            missingTransport.selectHistory.all { it.kind == PasswordBackupSelectCodec.KIND_REVISION }
+        )
+
+        for (badBlob in listOf(
+            ByteArray(0),
+            ByteArray(1),
+            ByteArray(7),
+            ByteArray(9),
+            ByteArray(16)
+        )) {
+            val transport = FakePasswordBackupTransport(revisionBlob = badBlob)
+            assertEquals(
+                "len=${badBlob.size}",
+                VaultRevisionResult.Unsupported,
+                PasswordBackupClient(transport, maxRetries = 0).readVaultRevision()
+            )
+        }
+
+        // App-level Unsupported on select is genuine protocol unsupported.
+        val appUnsupported = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        appUnsupported.selectFailures.addLast(PasswordBackupException.Unsupported())
+        assertEquals(
+            VaultRevisionResult.Unsupported,
+            PasswordBackupClient(appUnsupported, maxRetries = 0).readVaultRevision()
+        )
+
+        // Explicitly rejected kind-3 select with GATT 0x06 REQUEST_NOT_SUPPORTED.
+        val selectNotSupported = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        selectNotSupported.selectFailures.addLast(
+            PasswordBackupException.TransportFailure(
+                message = "GATT write failed (status=6)",
+                status = 0x06,
+                transient = false
+            )
+        )
+        assertEquals(
+            VaultRevisionResult.Unsupported,
+            PasswordBackupClient(selectNotSupported, maxRetries = 0).readVaultRevision()
+        )
+
+        // Malformed/oversized bounded reads are protocol/format unsupported.
+        val malformedRead = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        malformedRead.readFailuresAtCall[1] = PasswordBackupException.MalformedData("bad")
+        assertEquals(
+            VaultRevisionResult.Unsupported,
+            PasswordBackupClient(malformedRead, maxRetries = 0).readVaultRevision()
+        )
+        val oversizedRead = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        oversizedRead.readFailuresAtCall[1] = PasswordBackupException.OversizedBlob("bad")
+        assertEquals(
+            VaultRevisionResult.Unsupported,
+            PasswordBackupClient(oversizedRead, maxRetries = 0).readVaultRevision()
+        )
+    }
+
+    @Test
+    fun revisionTransientTransportErrorsMapToRetryableErrorNotUnsupported() = runBlocking {
+        // Every non-protocol transport status (including 0x06 on a data read)
+        // must remain retryable error, never firmware-unsupported.
+        for (status in listOf(0x03, 0x05, 0x85, 0x86)) {
+            val selectFailure = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+            selectFailure.selectFailures.addLast(
+                PasswordBackupException.TransportFailure(
+                    message = "GATT write failed (status=$status)",
+                    status = status,
+                    transient = false
+                )
+            )
+            val result = PasswordBackupClient(selectFailure, maxRetries = 0).readVaultRevision()
+            assertTrue(
+                "select status=$status must be Error, got $result",
+                result is VaultRevisionResult.Error
+            )
+        }
+        // 0x06 is unsupported only on the kind-3 select write, not on readData.
+        for (status in listOf(0x03, 0x05, 0x06, 0x85, 0x86)) {
+            val readFailure = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+            readFailure.readFailuresAtCall[1] = PasswordBackupException.TransportFailure(
+                message = "GATT read failed (status=$status)",
+                status = status,
+                transient = false
+            )
+            val readResult = PasswordBackupClient(readFailure, maxRetries = 0).readVaultRevision()
+            assertTrue(
+                "read status=$status must be Error, got $readResult",
+                readResult is VaultRevisionResult.Error
+            )
+        }
+
+        val timeout = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        timeout.readFailuresAtCall[1] = PasswordBackupException.Timeout()
+        timeout.readFailuresAtCall[2] = PasswordBackupException.Timeout()
+        val timeoutResult = PasswordBackupClient(timeout, maxRetries = 1).readVaultRevision()
+        assertTrue("timeout must be Error, got $timeoutResult", timeoutResult is VaultRevisionResult.Error)
+        // Transient failure was retried once (one extra select+read pair).
+        assertEquals(2, timeout.selectHistory.size)
+
+        val inFlight = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        inFlight.selectFailures.addLast(
+            PasswordBackupException.TransportFailure(
+                message = "Another Bluetooth operation is in progress",
+                transient = false
+            )
+        )
+        assertTrue(
+            PasswordBackupClient(inFlight, maxRetries = 0).readVaultRevision()
+                is VaultRevisionResult.Error
+        )
+
+        val disconnected = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        disconnected.readFailuresAtCall[1] = PasswordBackupException.Disconnected()
+        assertTrue(
+            PasswordBackupClient(disconnected, maxRetries = 0).readVaultRevision()
+                is VaultRevisionResult.Error
+        )
+
+        val cancelled = FakePasswordBackupTransport(revisionBlob = ByteArray(8))
+        cancelled.selectFailures.addLast(PasswordBackupException.Cancelled("cancelled"))
+        assertTrue(
+            PasswordBackupClient(cancelled, maxRetries = 0).readVaultRevision()
+                is VaultRevisionResult.Cancelled
+        )
+    }
+
+    @Test
+    fun revisionReaderInterfaceIsInjectableForPureTests() = runBlocking {
+        val reader = object : VaultRevisionReader {
+            override suspend fun readRevision(): VaultRevisionResult =
+                VaultRevisionResult.Supported(41UL)
+        }
+        assertEquals(VaultRevisionResult.Supported(41UL), reader.readRevision())
+
+        val fake = FakePasswordBackupTransport(
+            revisionBlob = VaultRevisionCodec.encodeUInt64LE(99UL)
+        )
+        val clientReader = object : VaultRevisionReader {
+            override suspend fun readRevision(): VaultRevisionResult =
+                PasswordBackupClient(fake, maxRetries = 0).readVaultRevision()
+        }
+        assertEquals(VaultRevisionResult.Supported(99UL), clientReader.readRevision())
     }
 }

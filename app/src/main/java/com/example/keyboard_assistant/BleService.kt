@@ -1891,6 +1891,21 @@ class BleService(private val context: Context) {
         }
     }
 
+    /**
+     * Reads the current vault revision via E102/E101 kind 3 (8-byte unsigned
+     * little-endian) under the same mutex/timeout/single-in-flight discipline
+     * as backup reads. Call only after an initialized vault metadata read.
+     */
+    suspend fun readPasswordVaultRevision(): VaultRevisionResult {
+        return passwordProtocolMutex.withLock {
+            synchronized(passwordLock) { passwordOperationCancelled = false }
+            PasswordBackupClient(
+                transport = GattPasswordBackupTransport(),
+                maxRetries = MAX_READ_RETRIES
+            ).readVaultRevision()
+        }
+    }
+
     fun cancelPasswordVaultRead() {
         cancelPendingPasswordOperation("Password vault read cancelled")
     }

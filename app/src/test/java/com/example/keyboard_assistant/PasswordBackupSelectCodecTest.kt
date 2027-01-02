@@ -102,8 +102,29 @@ class PasswordBackupSelectCodecTest {
     }
 
     @Test
+    fun kind3RevisionEncodesFourByteFrameWithoutName() {
+        assertArrayEquals(
+            byteArrayOf(3, 0, 0, 0),
+            PasswordBackupSelectCodec.encode(PasswordBackupSelectCodec.KIND_REVISION, 0)
+        )
+        assertArrayEquals(
+            byteArrayOf(3, 0xFF.toByte(), 0xFF.toByte(), 0),
+            PasswordBackupSelectCodec.encode(PasswordBackupSelectCodec.KIND_REVISION, 0xFFFF)
+        )
+        assertArrayEquals(
+            PasswordBackupSelectCodec.encode(PasswordBackupSelectCodec.KIND_REVISION, 0),
+            PasswordBackupSelectCodec.encode(PasswordBackupSelectCodec.KIND_REVISION, 0, "")
+        )
+        for (name in listOf("a", "Wifi", " ")) {
+            assertThrows("name='$name'", IllegalArgumentException::class.java) {
+                PasswordBackupSelectCodec.encode(PasswordBackupSelectCodec.KIND_REVISION, 0, name)
+            }
+        }
+    }
+
+    @Test
     fun invalidKindsAreRejected() {
-        for (kind in listOf(-1, -100, 3, 4, 99)) {
+        for (kind in listOf(-1, -100, 4, 5, 99)) {
             assertThrows("kind=$kind", IllegalArgumentException::class.java) {
                 PasswordBackupSelectCodec.encode(kind, 0, null)
             }

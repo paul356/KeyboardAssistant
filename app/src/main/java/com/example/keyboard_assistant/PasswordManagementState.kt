@@ -399,14 +399,4 @@ object PasswordManagementGating {
         return PasswordVaultStateReducer.canRefresh(vaultState) && !management.busy
     }
 
-    fun canExport(
-        vaultState: PasswordsUiState,
-        management: PasswordManagementUiState,
-        isExporting: Boolean
-    ): Boolean {
-        return PasswordVaultStateReducer.canExport(vaultState) &&
-            !isExporting &&
-            !management.busy &&
-            !management.requiresRefresh
-    }
 }

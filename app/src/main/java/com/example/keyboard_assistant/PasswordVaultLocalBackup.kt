@@ -10,11 +10,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.Clock
 
-/** Explicit SAF export path; never invoked by automatic local snapshot saves. */
-fun interface ExplicitBackupExportPort {
-    fun export(payload: String, fileName: String)
-}
-
 object PasswordVaultLocalBackupPolicy {
     fun isEligible(state: PasswordsUiState): Boolean {
         return state is PasswordsUiState.Empty || state is PasswordsUiState.Records
@@ -37,8 +32,10 @@ object LocalBackupFailureLog {
 }
 
 /**
- * Coordinates automatic App-private vault snapshots and explicit export
- * payloads around the shared v2 backup builder ([PasswordBackupExport.buildPayload]).
+ * Legacy single-snapshot coordinator retained for revision-unsupported
+ * firmware (the PR #10 `vault-backup/latest.json` v2 snapshot). Revision-capable
+ * firmware uses the per-address v3 cache coordinator instead, and user-initiated
+ * export always uses the v3 cache builder.
  * Saves are serialized and tagged so a stale state can never overwrite a newer
  * snapshot; failures leave the previous file untouched and report only the
  * error class.
@@ -46,8 +43,7 @@ object LocalBackupFailureLog {
 class PasswordVaultLocalBackupCoordinator(
     private val store: LocalBackupStore,
     private val base64: Base64TextEncoder,
-    private val clock: Clock = Clock.systemDefaultZone(),
-    private val explicitExportPort: ExplicitBackupExportPort? = null
+    private val clock: Clock = Clock.systemDefaultZone()
 ) {
     private val writeMutex = Mutex()
 
@@ -62,11 +58,7 @@ class PasswordVaultLocalBackupCoordinator(
 
     fun isLatestToken(token: Long): Boolean = synchronized(this) { token == latestToken }
 
-    fun canExport(state: PasswordsUiState): Boolean {
-        return PasswordVaultLocalBackupPolicy.isEligible(state)
-    }
-
-    /** Eligibility + state conversion + shared v2 payload build for a refresh result. */
+    /** Eligibility + state conversion + shared legacy v2 payload build for a refresh result. */
     fun prepareRefreshBackup(
         result: VaultReadResult,
         deviceName: String,
@@ -79,7 +71,7 @@ class PasswordVaultLocalBackupCoordinator(
         return buildLocalBackup(state, deviceName, savedAt)
     }
 
-    /** Eligibility + next vault state + shared v2 payload build for an admin reload. */
+    /** Eligibility + next vault state + shared legacy v2 payload build for an admin reload. */
     fun prepareAdminReloadBackup(
         current: PasswordsUiState,
         opcode: Int,
@@ -144,42 +136,17 @@ class PasswordVaultLocalBackupCoordinator(
         }
     }
 
-    /**
-     * Explicit export path: builds the shared v2 payload and hands it to
-     * [port]. Never touches the local snapshot store.
-     */
-    fun exportExplicit(
-        state: PasswordsUiState,
-        deviceName: String,
-        fileName: String,
-        exportedAt: String = currentTimestamp(),
-        port: ExplicitBackupExportPort? = explicitExportPort
-    ): Boolean {
-        val payload = buildPayload(state, deviceName, exportedAt) ?: return false
-        val targetPort = port ?: return false
-        targetPort.export(payload, fileName)
-        return true
-    }
-
-    private fun buildPayload(
-        state: PasswordsUiState,
-        deviceName: String,
-        exportedAt: String
-    ): String? {
-        return PasswordBackupExport.buildPayload(
-            state = state,
-            deviceName = deviceName,
-            exportedAt = exportedAt,
-            base64 = base64
-        )
-    }
-
     private fun buildLocalBackup(
         state: PasswordsUiState,
         deviceName: String,
         savedAt: String
     ): LocalVaultBackup? {
-        val payload = buildPayload(state, deviceName, savedAt) ?: return null
+        val payload = PasswordBackupExport.buildLegacyV2Payload(
+            state = state,
+            deviceName = deviceName,
+            exportedAt = savedAt,
+            base64 = base64
+        ) ?: return null
         val recordCount = when (state) {
             is PasswordsUiState.Empty -> 0
             is PasswordsUiState.Records -> state.records.size
@@ -190,7 +157,7 @@ class PasswordVaultLocalBackupCoordinator(
             savedAt = savedAt,
             recordCount = recordCount,
             deviceName = deviceName,
-            payloadSchemaVersion = PasswordBackupJson.VERSION,
+            payloadSchemaVersion = PasswordBackupJson.LEGACY_VERSION,
             payload = payload
         )
     }

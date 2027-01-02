@@ -151,6 +151,11 @@ object LocalBackupEnvelopeJson {
     }
 
     fun decode(json: String): LocalVaultBackup {
+        if (json.length > PasswordBackupJson.MAX_JSON_BYTES ||
+            json.toByteArray(Charsets.UTF_8).size > PasswordBackupJson.MAX_JSON_BYTES
+        ) {
+            invalid()
+        }
         val root = BackupJsonParser(json).parse()
         val obj = root as? BackupJsonValue.JsonObject ?: invalid()
         val schema = obj.requiredLong("local_snapshot_schema")
@@ -162,13 +167,13 @@ object LocalBackupEnvelopeJson {
         val recordCount = recordCountLong.toInt()
         val deviceName = obj.requiredString("device")
         val payloadSchemaVersionLong = obj.requiredLong("payload_schema_version")
-        if (payloadSchemaVersionLong != PasswordBackupJson.VERSION.toLong()) invalid()
+        if (payloadSchemaVersionLong != PasswordBackupJson.LEGACY_VERSION.toLong()) invalid()
         val payload = obj.requiredString("payload")
         if (payload.isBlank()) invalid()
 
         val payloadObj = BackupJsonParser(payload).parse() as? BackupJsonValue.JsonObject ?: invalid()
         if (payloadObj.requiredString("format") != PasswordBackupJson.FORMAT) invalid()
-        if (payloadObj.requiredLong("version") != PasswordBackupJson.VERSION.toLong()) invalid()
+        if (payloadObj.requiredLong("version") != PasswordBackupJson.LEGACY_VERSION.toLong()) invalid()
         if (payloadObj.requiredString("exported_at") != savedAt) invalid()
         if (payloadObj.requiredString("device") != deviceName) invalid()
         if (payloadObj.requiredString("vault_meta").isEmpty()) invalid()
@@ -214,7 +219,10 @@ internal sealed interface BackupJsonValue {
     data object JsonNull : BackupJsonValue
 }
 
-internal class BackupJsonParser(private val text: String) {
+internal class BackupJsonParser(
+    private val text: String,
+    private val errorMessage: String = "Invalid local backup snapshot"
+) {
     private var pos = 0
     private var depth = 0
 
@@ -263,6 +271,7 @@ internal class BackupJsonParser(private val text: String) {
             skipWhitespace()
             if (pos >= text.length || text[pos] != '"') fail()
             val key = parseString()
+            if (fields.containsKey(key)) fail()
             skipWhitespace()
             if (pos >= text.length || text[pos] != ':') fail()
             pos++
@@ -395,7 +404,7 @@ internal class BackupJsonParser(private val text: String) {
         depth--
     }
 
-    private fun fail(): Nothing = throw LocalBackupFormatException("Invalid local backup snapshot")
+    private fun fail(): Nothing = throw LocalBackupFormatException(errorMessage)
 
     companion object {
         private const val MAX_DEPTH = 64
@@ -444,6 +453,7 @@ object DefaultLocalBackupFileOps : LocalBackupFileOps {
 interface LocalBackupStore {
     fun write(backup: LocalVaultBackup)
     fun read(): LocalBackupReadResult
+    fun delete(): Boolean
 }
 
 /**
@@ -504,6 +514,8 @@ class PasswordBackupLocalStore(
                 LocalBackupReadResult.Missing
             } else if (!target.isFile) {
                 LocalBackupReadResult.Corrupt("Snapshot is not a regular file")
+            } else if (target.length() > PasswordBackupJson.MAX_JSON_BYTES) {
+                LocalBackupReadResult.Corrupt("Snapshot is too large")
             } else {
                 val text = target.readText(Charsets.UTF_8)
                 LocalBackupReadResult.Loaded(LocalBackupEnvelopeJson.decode(text))
@@ -515,6 +527,11 @@ class PasswordBackupLocalStore(
         } catch (e: SecurityException) {
             LocalBackupReadResult.Corrupt("Snapshot could not be read")
         }
+    }
+
+    override fun delete(): Boolean {
+        val target = snapshotFile
+        return target.isFile && target.delete()
     }
 
     companion object {
