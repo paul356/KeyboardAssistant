@@ -42,15 +42,11 @@ class PasswordVaultLocalBackupCoordinatorTest {
         )
     }
 
-    private fun coordinator(
-        store: LocalBackupStore,
-        port: ExplicitBackupExportPort? = null
-    ): PasswordVaultLocalBackupCoordinator {
+    private fun coordinator(store: LocalBackupStore): PasswordVaultLocalBackupCoordinator {
         return PasswordVaultLocalBackupCoordinator(
             store = store,
             base64 = base64,
-            clock = fixedClock,
-            explicitExportPort = port
+            clock = fixedClock
         )
     }
 
@@ -144,8 +140,7 @@ class PasswordVaultLocalBackupCoordinatorTest {
     @Test
     fun refreshAutoSaveSavesEmptyAndRecordsExactlyOncePerSuccess() {
         val store = TestLocalBackupStore()
-        val port = RecordingExportPort()
-        val coordinator = coordinator(store, port)
+        val coordinator = coordinator(store)
 
         val invalidResults = listOf(
             VaultReadResult.Unsupported("old firmware"),
@@ -182,7 +177,7 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals("Keyboard", emptyBackup.deviceName)
         assertEquals(fixtureTime, emptyBackup.savedAt)
         assertEquals(
-            PasswordBackupExport.buildPayload(
+            PasswordBackupExport.buildLegacyV2Payload(
                 PasswordsUiState.Empty(meta()),
                 "Keyboard",
                 fixtureTime,
@@ -206,7 +201,7 @@ class PasswordVaultLocalBackupCoordinatorTest {
         val recordsBackup = (recordsResult as LocalBackupResult.Saved).backup
         assertEquals(2, recordsBackup.recordCount)
         assertEquals(
-            PasswordBackupExport.buildPayload(
+            PasswordBackupExport.buildLegacyV2Payload(
                 recordsState(2),
                 "Keyboard Renamed",
                 "2026-12-26T13:14:16Z",
@@ -219,15 +214,12 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertFalse(recordsBackup.payload.contains("CorruptOne"))
         assertFalse(recordsBackup.payload.contains("CorruptTwo"))
 
-        // Default automatic path never touches the explicit SAF/export port.
-        assertTrue(port.calls.isEmpty())
     }
 
     @Test
-    fun invalidVaultStatesAreSkippedWithoutStoreOrExporterCalls() {
+    fun invalidVaultStatesAreSkippedWithoutStoreCalls() {
         val store = TestLocalBackupStore()
-        val port = RecordingExportPort()
-        val coordinator = coordinator(store, port)
+        val coordinator = coordinator(store)
         val states = listOf(
             PasswordsUiState.Disconnected("Disconnected"),
             PasswordsUiState.Idle,
@@ -247,14 +239,12 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals(0, store.writes.size)
         assertEquals(0L, coordinator.currentToken())
         assertNull(store.current)
-        assertTrue(port.calls.isEmpty())
     }
 
     @Test
     fun adminReloadAutoSavesOnlyValidReloadedStates() {
         val store = TestLocalBackupStore()
-        val port = RecordingExportPort()
-        val coordinator = coordinator(store, port)
+        val coordinator = coordinator(store)
         val current = PasswordsUiState.Records(meta(), recordsState(1).records, emptyList())
         val okAdd = completed(PasswordAdminOpcodes.ADD, PasswordAdminStatus.OK)
 
@@ -353,83 +343,6 @@ class PasswordVaultLocalBackupCoordinatorTest {
         assertEquals(2, store.writes.size)
         assertEquals(2L, coordinator.currentToken())
 
-        assertTrue(port.calls.isEmpty())
-    }
-
-    @Test
-    fun explicitExportUsesSharedBuilderAndDoesNotAlterLocalSnapshot() {
-        val store = TestLocalBackupStore()
-        val port = RecordingExportPort()
-        val coordinator = coordinator(store)
-        val state = recordsState(2)
-        val saved = saveRefresh(
-            coordinator,
-            VaultReadResult.Records(meta(), state.records, state.corruptNames),
-            "Keyboard",
-            fixtureTime
-        )
-        assertTrue(saved is LocalBackupResult.Saved)
-        val snapshotBefore = store.current
-        val writeCountBefore = store.writes.size
-
-        val exported = coordinator.exportExplicit(
-            state = state,
-            deviceName = "Keyboard",
-            fileName = "esp32-keyboard-password-backup-20261226-131415.json",
-            exportedAt = fixtureTime,
-            port = port
-        )
-        assertTrue(exported)
-        assertEquals(1, port.calls.size)
-        val call = port.calls.single()
-        assertEquals("esp32-keyboard-password-backup-20261226-131415.json", call.fileName)
-        assertEquals(snapshotBefore!!.payload, call.payload)
-        assertEquals(
-            PasswordBackupExport.buildPayload(state, "Keyboard", fixtureTime, base64),
-            call.payload
-        )
-        assertEquals(snapshotBefore, store.current)
-        assertEquals(writeCountBefore, store.writes.size)
-
-        val invalidState = PasswordsUiState.Error("bad")
-        assertFalse(coordinator.canExport(invalidState))
-        assertFalse(
-            coordinator.exportExplicit(
-                state = invalidState,
-                deviceName = "Keyboard",
-                fileName = "backup.json",
-                exportedAt = fixtureTime,
-                port = port
-            )
-        )
-        assertEquals(1, port.calls.size)
-
-        // Failing export port propagates to the production caller, which logs
-        // only the exception class and keeps the local snapshot untouched.
-        val exportSecret = "ExportSecret_31"
-        val failingPort = ExplicitBackupExportPort { _, _ ->
-            throw IOException("export failed secret:$exportSecret")
-        }
-        var failure: IOException? = null
-        try {
-            coordinator.exportExplicit(
-                state = state,
-                deviceName = "Keyboard",
-                fileName = "backup.json",
-                exportedAt = fixtureTime,
-                port = failingPort
-            )
-            fail("Expected export failure")
-        } catch (e: IOException) {
-            failure = e
-        }
-        assertNotNull(failure)
-        assertEquals("IOException", failure!!.javaClass.simpleName)
-        val logMessage = LocalBackupFailureLog.exportMessage(failure.javaClass.simpleName)
-        assertTrue(logMessage.contains("IOException"))
-        assertFalse(logMessage.contains(exportSecret))
-        assertEquals(snapshotBefore, store.current)
-        assertEquals(writeCountBefore, store.writes.size)
     }
 
     @Test
@@ -773,6 +686,8 @@ class PasswordVaultLocalBackupCoordinatorTest {
             current = backup
         }
 
+        override fun delete(): Boolean = false
+
         override fun read(): LocalBackupReadResult {
             if (gateNextRead) {
                 gateNextRead = false
@@ -827,14 +742,8 @@ class PasswordVaultLocalBackupCoordinatorTest {
                     ?: LocalBackupReadResult.Missing
             }
         }
+
+        override fun delete(): Boolean = false
     }
 
-    private data class ExportCall(val payload: String, val fileName: String)
-
-    private class RecordingExportPort : ExplicitBackupExportPort {
-        val calls = mutableListOf<ExportCall>()
-        override fun export(payload: String, fileName: String) {
-            calls.add(ExportCall(payload, fileName))
-        }
-    }
 }

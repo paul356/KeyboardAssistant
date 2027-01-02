@@ -11,7 +11,7 @@ Changes are synced back to the keyboard over BLE.
 - View and edit key mappings across multiple layers
 - Manage macros
 - Persist layout changes to the keyboard via BLE GATT
-- Passwords tab for listing/exporting the encrypted vault, automatic App-private encrypted snapshots, and managing records by name
+- Passwords tab for listing/exporting the encrypted vault, per-keyboard v3 local sync cache with revision/pending state, and managing records by name
 
 ## Passwords tab: encrypted vault management and backup
 
@@ -25,6 +25,16 @@ supports it, manages records keyed by their plaintext name:
   read-only, chunked encrypted data for the selected kind/offset). Select kinds
   are `0` raw vault metadata, `1` streamed name-list and `2` raw record by
   trimmed plaintext name (1–15 printable ASCII bytes).
+  Kind `3` reads the current vault revision: after selecting kind 3 at offset
+  `0` with no name (`E102` frame `[3, 0, 0, 0]`), the App reads the 8-byte
+  payload from `E101` using the same bounded select/read helpers, mutex,
+  single-in-flight ownership and timeouts as backup reads, and decodes it as an
+  unsigned 64-bit little-endian integer. This is only valid for an initialized
+  vault (same preconditions as kinds 0/1); an uninitialized vault uses the
+  no-vault path. Firmware that lacks kind 3, returns an error/unavailable, or
+  returns the wrong length is reported as unsupported and requires a firmware
+  update. The revision is never derived from `exported_at`, timestamps, file
+  metadata or cached guesses.
 - The name-list blob (kind 1) is a concatenation of `[name_len][name]` entries
   for every valid encrypted record in canonical ASCII-case-insensitive
   ascending order, with no count prefix and empty when there are no records;
@@ -88,41 +98,128 @@ outcome requires a successful Refresh before any further management command.
 Failed authentication uses the keyboard's shared lockout and shows the remaining
 lockout seconds for both BAD_AUTH and LOCKED.
 
-### Local automatic backup
+### Per-keyboard local sync cache and pending state
 
-After every successful vault refresh/sync (or successful management reload), the
-App automatically saves one encrypted snapshot in a dedicated App-private
-`vault-backup` directory; no file picker or storage permission is involved.
-This directory is excluded from Android Auto Backup and device transfer, and is
-never written to public storage. The Passwords tab shows a concise status such
-as `Local backup saved · 3 records · <timestamp>`, or a non-blocking failure
-notice keeping the previous valid snapshot when a write fails. The snapshot
-wraps the same v2 backup payload as explicit export plus local metadata
-(`local_snapshot_schema`, `saved_at`, `record_count`, `device`,
-`payload_schema_version`, `payload`) and is replaced atomically via a temp file
-+ rename in the same directory.
+The App keeps one local sync cache entry per normalized BLE address (the
+uppercase MAC address of the sync target) inside the App-private `vault-cache`
+directory. No file picker or storage permission is involved. Both `vault-backup`
+(legacy) and `vault-cache` are excluded from Android Auto Backup, cloud backup
+and device transfer, and are never written to public storage. Each entry is
+stored as one JSON document replaced atomically via a same-directory temp file,
+flush/fsync and rename; updates are serialized, persist across app restarts, and
+entries for different addresses never mix.
 
-The local snapshot contains encrypted records and plaintext record names,
-device names and timestamps only; it never contains plaintext passwords or the
-local unlock password, and saving it never prompts for or uses the local
-password. Clearing App data or uninstalling the App removes the local snapshot;
-files you explicitly exported remain in the location you chose. Automatic
-saves never open a document picker, and the local snapshot is not
-imported/restored automatically (restoring backups remains unsupported).
+Each entry stores the normalized address, the local revision `A` (unsigned
+64-bit decimal string, no signed overflow), `local_change_pending`, device name,
+timestamp, the exact 84-byte vault metadata and the raw encrypted record blobs
+(plus plaintext record names like a backup). It never contains plaintext
+passwords or the local unlock password, and payloads, names and secrets are
+never logged. Missing, legacy-format or corrupt entries are handled without
+crashing; a corrupt entry is reported as unreadable and is not overwritten
+automatically.
+
+`local_change_pending` rules:
+
+- Set to `true` by JSON import or local edits (downstream features). The pure
+  `importBackupToCache` helper only applies when a local cache already exists
+  for the address, replaces metadata and all records atomically, sets
+  `A = A_old + 1` (never the JSON revision + 1), and sets pending to `true`.
+  Legacy v2 imports are allowed with an unknown source revision (`null`).
+  Import never writes to the keyboard or SAF and never decrypts records.
+- Cleared by a successful keyboard download/replacement (`A = K`,
+  `pending = false`), by explicit keyboard-version adoption in a conflict, or
+  after the keyboard accepts the local cache (`markAcceptedByKeyboard(address,
+  revision = A)` sets `pending = false` and leaves `A` unchanged).
+- Explicit v3 export never bumps `A` and never clears pending.
+
+### Legacy v2 single snapshot
+
+The previous App-private `vault-backup/latest.json` envelope (v2 payload) is
+treated as a legacy snapshot. It is detected read-only and presented with its
+unknown revision, record count, export timestamp and device name; it is never
+automatically assigned to any keyboard address. Migration to an address cache
+requires both explicit user confirmation for the current target keyboard and a
+successful synchronized keyboard read: the cache is created from that confirmed
+keyboard state (`A = K`, `pending = false`) and the legacy snapshot is retired
+(deleted). Cancel leaves the legacy snapshot untouched and no cache entry is
+created. Revision-capable firmware never writes a v2 legacy snapshot. Firmware
+without revision support may keep the old v2 snapshot behavior only when no
+per-keyboard v3 cache is active.
+
+### Sync direction matrix and import gate
+
+The App never pushes local changes to the keyboard automatically and never
+silently overwrites either side. Revisions are compared as unsigned 64-bit
+values only:
+
+- **Revision unsupported / older firmware**: show firmware update required; do
+  not sync or overwrite any per-address cache; import gate is false. The
+  password list/read UI still works, and an existing cache is preserved, but
+  sync cache updates and v3 export are unavailable. Unsupported state is never
+  exported as a current revision.
+- **Keyboard vault absent (`Uninitialized`, `K = 0`)**: with no local cache there
+  is no cache state; with a local cache the UI prompts to restore the local
+  cache to the keyboard. Nothing is written automatically and the cache stays
+  unchanged; the import gate is false.
+- **No local cache for the address + keyboard has vault at `K`**: with no legacy
+  snapshot, download the keyboard vault and initialize the cache with `A = K`,
+  `pending = false`. If an unconfirmed legacy snapshot exists, require explicit
+  target-keyboard confirmation first; after confirmation plus a successful sync,
+  initialize `A = K`, `pending = false` and retire the legacy snapshot.
+- **`K > A`**: download the keyboard vault, replace the local cache with `A = K`,
+  `pending = false`. A pending lower local revision is never pushed.
+- **`K == A`, `pending = false`**: clean synced / no-op; reuse the cache. The
+  import gate is true when connected, synced read succeeded, revision is
+  supported and the App is not loading/busy.
+- **`K == A`, `pending = true`**: equal-revision pending conflict. Do not
+  overwrite or restore automatically; the import gate is false. Only explicit
+  keyboard-version adoption clears pending (replacing the cache with the
+  keyboard copy and `pending = false`); equal revisions cannot be pushed
+  because local restore requires `A > K`.
+- **`K < A`**: local-newer conflict. Never overwrite local or silently push;
+  the import gate is false. Explicit choices: (1) **Use keyboard version**
+  replaces the local cache with the keyboard copy (`A = K`, `pending = false`);
+  (2) **Restore keyboard from local cache** is allowed only when `A > K` with
+  explicit user confirmation. Keyboard restore writeback is not implemented in
+  this release; the UI shows the option as unavailable with an explanation and
+  keeps the local cache unchanged. After a downstream restore is accepted the
+  App clears pending for `A` without changing `A`.
+- **Initialized legacy keyboard with `K = 0`**: behaves as `K < A` when `A > 0`
+  (local-newer conflict).
+- **Legacy cache without revision**: fetch the keyboard and require an explicit
+  choice; it is never auto-overwritten or auto-assigned.
+- **Corrupt cache**: report unreadable; explicit keyboard-version choice is
+  required to replace it.
+
+The pure `ImportGate` exposes whether a downstream import UI may proceed. It is
+true only when connected, the vault read succeeded, revision is supported, a
+valid cache exists for the current address, `A == K`, no local change is
+pending, there is no unresolved conflict, and the App is not loading/busy. Every
+other state returns false with a reason (disconnected, not synced, unsupported
+firmware, pending, cache missing, version mismatch, conflict, keyboard no
+vault, legacy/corrupt cache, busy).
 
 ### Backup export
 
 **Export Backup** explicitly opens the Android Storage Access Framework
-document picker so you choose the destination file (suggested name
-`esp32-keyboard-password-backup-YYYYMMDD-HHmmss.json`). The exported UTF-8 JSON
-contains the exact 84-byte vault metadata blob and each valid record's encrypted
-fields, Base64-encoded:
+document picker only after the user taps the button (suggested name
+`esp32-keyboard-password-backup-YYYYMMDD-HHmmss.json`). It exports the active
+per-address local cache as schema **v3**, with `vault_revision` equal to the
+cache's local revision `A`. Export works offline when a valid cache exists,
+including while local changes are pending; it does not increment `A`, does not
+clear pending and does not modify the cache. Export is unavailable with a clear
+message when no cache exists for the current address, the cache is unreadable,
+or the keyboard firmware's vault revision is unsupported. A legacy snapshot is
+never exported as the current revision. The exported UTF-8 JSON contains the
+exact 84-byte vault metadata blob and each valid record's encrypted fields,
+Base64-encoded:
 
 ```json
 {
   "format": "esp32_keyboard_password_backup",
-  "version": 2,
-  "exported_at": "<ISO-8601>",
+  "version": 3,
+  "vault_revision": 42,
+  "exported_at": "<ISO-8601, display only>",
   "device": "<BLE device name>",
   "vault_meta": "<base64 of raw 84-byte meta blob>",
   "records": [
@@ -136,36 +233,61 @@ fields, Base64-encoded:
   ]
 }
 ```
-The backup file contains encrypted records and plaintext record names. It does
-not contain plaintext passwords or the local password, and records carry no
-numeric ID. An initialized vault with no records can still be exported
-(metadata only, empty `records` list). Restoring/importing backups is not
-supported.
+
+`version` is the document schema version and `vault_revision` is an independent
+unsigned 64-bit revision (`0` through `18446744073709551615`). `exported_at` is
+display metadata only and is never used as a revision. The backup file contains
+encrypted records and plaintext record names; it does not contain plaintext
+passwords or the local password, and records carry no numeric ID. An initialized
+vault with no records can still be exported (metadata only, empty `records`
+list).
+
+The strict `PasswordBackupParser` for import/preview accepts v3 (with required
+numeric `vault_revision`) and legacy v2 (exact v2 fields, no `vault_revision`;
+a v2 document containing `vault_revision` is rejected). It rejects unknown or
+missing `format`, versions other than 2/3, malformed/truncated JSON, duplicate
+or unexpected keys, wrong types, invalid Base64, metadata not exactly 84 bytes,
+more than 255 records, documents over 256 KiB, invalid record names (trimmed
+1–15 printable ASCII, not reserved `meta`, no spaces-only names),
+`raw_record` outside 41–111 bytes, and nonce/ciphertext/tag inconsistent with
+`raw_record`, as well as trailing data. Metadata and raw record bytes are
+preserved byte-for-byte without decrypting or re-encrypting. It returns preview
+data (record count, `exported_at`, device, source revision — `null` for v2 —
+warnings and legacy flag) and never plaintext passwords. The JSON import UI flow
+and keyboard restore writeback are not part of this release.
 
 ### Firmware requirement
 
 The Passwords tab requires backup-aware firmware exposing `0xE101`/`0xE102`
-with the kind/name-list record protocol. Older firmware is detected only by
-missing `E101`/`E102` characteristics or legacy record-shaped payloads
-(`PR`/`PM`), which map to firmware unsupported. Because the old index
-characteristic is never probed or used, detection is inherently limited: an
-older empty vault or an older vault without the selected legacy record can
-produce an empty name list and valid metadata, resembling an initialized empty
-new-protocol vault. No data corruption or wrong-record display occurs, and no
-backward compatibility or migration is provided. Managing the vault
-(setup/add/edit/delete) additionally requires firmware exposing
-`0xE104`/`0xE105` and handling the authenticated name-keyed management commands.
-The Keyboard and Macros tabs continue to work normally either way.
+with the kind/name-list record protocol (kinds 0, 1 and 2). Per-keyboard sync
+cache comparisons, the import gate and v3 export additionally require kind 3
+to return the 8-byte unsigned little-endian vault revision; if kind 3 is
+missing or returns an error, unavailable status or wrong length, the UI shows a
+firmware-update-required message and disables cache sync/import/export while
+keeping the existing password list/read UI and any existing local cache intact.
+The revision is never inferred from timestamps or file metadata. Older firmware
+is detected only by missing `E101`/`E102` characteristics or legacy
+record-shaped payloads (`PR`/`PM`), which map to firmware unsupported. Because
+the old index characteristic is never probed or used, detection is inherently
+limited: an older empty vault or an older vault without the selected legacy
+record can produce an empty name list and valid metadata, resembling an
+initialized empty new-protocol vault. No data corruption or wrong-record
+display occurs, and no backward compatibility or migration is provided.
+Managing the vault (setup/add/edit/delete) additionally requires firmware
+exposing `0xE104`/`0xE105` and handling the authenticated name-keyed management
+commands. The Keyboard and Macros tabs continue to work normally either way.
 
 ### Security boundaries
 
 The App does not derive or decrypt keys, does not read or reveal plaintext
 passwords, and does not store local passwords or manual secrets. Transient
 password fields are masked/cleared after send or cancel, and command/frame byte
-arrays are zeroed after use. There is no input/typing-to-host action and no
-keyboard Report Target switching in the App; on-device Input Password remains a
-keyboard-only feature. No new permissions or external storage are added; only
-the App-private local snapshot file is stored by the App.
+arrays are zeroed after use. Cache payloads, record names and secrets are never
+logged; failure status reports only error classes. There is no
+input/typing-to-host action and no keyboard Report Target switching in the App;
+on-device Input Password remains a keyboard-only feature. No new permissions or
+external storage are added; only App-private per-address cache entries and the
+legacy snapshot file are stored by the App.
 
 ## Troubleshooting: firmware upgrades and a stale Bluetooth GATT cache
 

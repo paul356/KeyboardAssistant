@@ -115,9 +115,9 @@ class PasswordBackupLocalStoreTest {
         assertEquals(fixtureTime, backup.savedAt)
         assertEquals(2, backup.recordCount)
         assertEquals("KB \"A\"\n\\B", backup.deviceName)
-        assertEquals(PasswordBackupJson.VERSION, backup.payloadSchemaVersion)
+        assertEquals(PasswordBackupJson.LEGACY_VERSION, backup.payloadSchemaVersion)
 
-        val exported = PasswordBackupExport.buildPayload(
+        val exported = PasswordBackupExport.buildLegacyV2Payload(
             state = recordsState(),
             deviceName = "KB \"A\"\n\\B",
             exportedAt = fixtureTime,
@@ -163,7 +163,7 @@ class PasswordBackupLocalStoreTest {
         assertTrue(result is LocalBackupResult.Saved)
         val saved = (result as LocalBackupResult.Saved).backup
         assertEquals(0, saved.recordCount)
-        assertEquals(PasswordBackupJson.VERSION, saved.payloadSchemaVersion)
+        assertEquals(PasswordBackupJson.LEGACY_VERSION, saved.payloadSchemaVersion)
         assertTrue(saved.payload.contains("\"records\": []"))
         val loaded = PasswordBackupLocalStore(root).read()
         assertTrue(loaded is LocalBackupReadResult.Loaded)
@@ -233,8 +233,8 @@ class PasswordBackupLocalStoreTest {
             savedAt = fixtureTime,
             recordCount = 0,
             deviceName = device,
-            payloadSchemaVersion = PasswordBackupJson.VERSION,
-            payload = PasswordBackupExport.buildPayload(
+            payloadSchemaVersion = PasswordBackupJson.LEGACY_VERSION,
+            payload = PasswordBackupExport.buildLegacyV2Payload(
                 PasswordsUiState.Empty(buildValidMeta()),
                 device,
                 fixtureTime,
@@ -253,12 +253,11 @@ class PasswordBackupLocalStoreTest {
         val state = PasswordsUiState.Records(
             meta = buildValidMeta(),
             records = listOf(
-                VaultRecord(
-                    name = recordNameSentinel,
-                    nonce = ByteArray(12) { 1 },
-                    ciphertext = plaintextSecret.toByteArray(Charsets.UTF_8),
-                    tag = ByteArray(16) { 2 },
-                    rawRecord = ByteArray(0)
+                VaultRecordParser.parse(
+                    buildRecordBytes(
+                        name = recordNameSentinel,
+                        ciphertext = plaintextSecret.toByteArray(Charsets.UTF_8)
+                    )
                 ),
                 buildValidRecord(name = "Mail")
             ),
@@ -293,7 +292,7 @@ class PasswordBackupLocalStoreTest {
         assertEquals(fixtureTime, env.stringField("saved_at"))
         assertEquals(2L, env.longField("record_count"))
         assertEquals(deviceName, env.stringField("device"))
-        assertEquals(PasswordBackupJson.VERSION.toLong(), env.longField("payload_schema_version"))
+        assertEquals(PasswordBackupJson.LEGACY_VERSION.toLong(), env.longField("payload_schema_version"))
         assertNoForbiddenKeys(env)
 
         val payloadObj = parseObject(env.stringField("payload"))
@@ -302,7 +301,7 @@ class PasswordBackupLocalStoreTest {
             payloadObj.fields.keys.toList()
         )
         assertEquals(PasswordBackupJson.FORMAT, payloadObj.stringField("format"))
-        assertEquals(PasswordBackupJson.VERSION.toLong(), payloadObj.longField("version"))
+        assertEquals(PasswordBackupJson.LEGACY_VERSION.toLong(), payloadObj.longField("version"))
         assertEquals(fixtureTime, payloadObj.stringField("exported_at"))
         assertEquals(deviceName, payloadObj.stringField("device"))
         assertTrue(payloadObj.stringField("vault_meta").isNotEmpty())
@@ -452,7 +451,7 @@ class PasswordBackupLocalStoreTest {
             savedAt = fixtureTime,
             recordCount = valid.recordCount,
             deviceName = "OtherDevice",
-            payloadSchemaVersion = PasswordBackupJson.VERSION,
+            payloadSchemaVersion = PasswordBackupJson.LEGACY_VERSION,
             payload = valid.payload
         )
         assertTrue(decodeThrows(LocalBackupEnvelopeJson.encode(tamperedDevice)))

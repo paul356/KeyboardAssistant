@@ -97,6 +97,11 @@ fun PasswordsScreen(
     ) -> Unit,
     onDeletePassword: (targetName: String, localPassword: String) -> Unit,
     localBackupStatus: LocalBackupStatus,
+    vaultSyncState: PasswordVaultSyncSnapshot,
+    onUseKeyboardVersion: () -> Unit,
+    onConfirmLegacyMigration: () -> Unit,
+    onCancelLegacyMigration: () -> Unit,
+    onRestoreKeyboardFromLocal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val records = (state as? PasswordsUiState.Records)?.records ?: emptyList()
@@ -108,7 +113,15 @@ fun PasswordsScreen(
     val canManage = PasswordManagementGating.canManage(state, managementState, adminSupported)
     val canSetup = PasswordManagementGating.canSetup(state, managementState, adminSupported)
     val canRefresh = PasswordManagementGating.canRefresh(state, managementState)
-    val canExport = PasswordManagementGating.canExport(state, managementState, isExporting)
+    val exportGate = PasswordVaultExportGate.evaluate(
+        ExportGateInput(
+            cache = vaultSyncState.cache,
+            firmwareUnsupported = vaultSyncState.firmwareUnsupported,
+            busy = managementState.busy,
+            exporting = isExporting
+        )
+    )
+    val canExport = exportGate.allowed
 
     LaunchedEffect(state) {
         if (state is PasswordsUiState.Disconnected ||
@@ -153,6 +166,15 @@ fun PasswordsScreen(
             managementState = managementState,
             canSetup = canSetup,
             onSetupClick = { openDialog(PasswordDialog.Setup) }
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        VaultSyncStatusArea(
+            snapshot = vaultSyncState,
+            onUseKeyboardVersion = onUseKeyboardVersion,
+            onConfirmLegacyMigration = onConfirmLegacyMigration,
+            onCancelLegacyMigration = onCancelLegacyMigration,
+            onRestoreKeyboardFromLocal = onRestoreKeyboardFromLocal
         )
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -223,28 +245,40 @@ fun PasswordsScreen(
                 Text("Export Backup")
             }
         }
-        Spacer(modifier = Modifier.height(6.dp))
-
-        val localBackupText = LocalBackupStatusFormatter.format(localBackupStatus)
-        Text(
-            text = localBackupText.message,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (localBackupText.isError) {
-                MaterialTheme.colorScheme.error
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            }
-        )
-        localBackupText.lastSavedMessage?.let { lastSaved ->
+        if (!exportGate.allowed &&
+            exportGate.reason != ExportGateReason.BUSY &&
+            exportGate.reason != ExportGateReason.EXPORTING
+        ) {
             Text(
-                text = lastSaved,
+                text = PasswordVaultExportGate.unavailableMessage(exportGate.reason),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+        Spacer(modifier = Modifier.height(6.dp))
+
+        if (vaultSyncState.decision == PasswordVaultSyncDecision.UnsupportedFirmware) {
+            val localBackupText = LocalBackupStatusFormatter.format(localBackupStatus)
+            Text(
+                text = localBackupText.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (localBackupText.isError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            localBackupText.lastSavedMessage?.let { lastSaved ->
+                Text(
+                    text = lastSaved,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
         Text(
-            text = "Local backups stay in app-private storage; clearing App data or " +
-                "uninstalling removes the local snapshot. Exported files remain user-managed.",
+            text = "Local cache entries stay in app-private storage per keyboard address; " +
+                "clearing App data or uninstalling removes them. Exported files remain user-managed.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -346,6 +380,92 @@ fun PasswordsScreen(
             onEdit = { openDialog(PasswordDialog.Edit(current.info)) },
             onDelete = { openDialog(PasswordDialog.Delete(current.info)) }
         )
+    }
+}
+
+@Composable
+private fun VaultSyncStatusArea(
+    snapshot: PasswordVaultSyncSnapshot,
+    onUseKeyboardVersion: () -> Unit,
+    onConfirmLegacyMigration: () -> Unit,
+    onCancelLegacyMigration: () -> Unit,
+    onRestoreKeyboardFromLocal: () -> Unit
+) {
+    val ui = PasswordVaultSyncStatusFormatter.format(snapshot)
+    val detailColor = if (ui.isError) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = ui.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (ui.isError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                }
+            )
+            ui.detail?.let { detail ->
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = detailColor
+                )
+            }
+            if (ui.showUseKeyboardVersion) {
+                OutlinedButton(
+                    onClick = onUseKeyboardVersion,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Use keyboard version")
+                }
+            }
+            if (ui.showRestoreFromLocal) {
+                OutlinedButton(
+                    onClick = onRestoreKeyboardFromLocal,
+                    enabled = ui.restoreEnabled,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Restore keyboard from local cache")
+                }
+                ui.restoreExplanation?.let { explanation ->
+                    Text(
+                        text = explanation,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (ui.showConfirmLegacyMigration || ui.showCancelLegacyMigration) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (ui.showConfirmLegacyMigration) {
+                        Button(
+                            onClick = onConfirmLegacyMigration,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Confirm migration")
+                        }
+                    }
+                    if (ui.showCancelLegacyMigration) {
+                        OutlinedButton(
+                            onClick = onCancelLegacyMigration,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

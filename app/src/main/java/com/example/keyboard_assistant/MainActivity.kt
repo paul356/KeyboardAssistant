@@ -156,9 +156,11 @@ class MainActivity : ComponentActivity() {
                             viewModel.showDeviceSelectionDialog()
                         },
                         onExportBackupClick = {
-                            val fileName = PasswordBackupExport.suggestFileName()
-                            pendingBackupFileName = fileName
-                            createBackupDocumentLauncher.launch(fileName)
+                            if (viewModel.requestPasswordBackupExport()) {
+                                val fileName = PasswordBackupExport.suggestFileName()
+                                pendingBackupFileName = fileName
+                                createBackupDocumentLauncher.launch(fileName)
+                            }
                         },
                         modifier = Modifier.padding(innerPadding)
                     )
@@ -327,6 +329,7 @@ fun SimplifiedMainScreen(
     val localBackupStatus by viewModel.localBackupStatus.collectAsState()
     val passwordAdminSupported by viewModel.passwordAdminSupported.collectAsState()
     val passwordManagementState by viewModel.passwordManagementState.collectAsState()
+    val vaultSyncState by viewModel.vaultSyncState.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -428,6 +431,11 @@ fun SimplifiedMainScreen(
                             viewModel.deletePassword(targetName, localPassword)
                         },
                         localBackupStatus = localBackupStatus,
+                        vaultSyncState = vaultSyncState,
+                        onUseKeyboardVersion = { viewModel.useKeyboardVersion() },
+                        onConfirmLegacyMigration = { viewModel.confirmLegacyMigration() },
+                        onCancelLegacyMigration = { viewModel.cancelLegacyMigration() },
+                        onRestoreKeyboardFromLocal = { viewModel.restoreKeyboardFromLocalCache() },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

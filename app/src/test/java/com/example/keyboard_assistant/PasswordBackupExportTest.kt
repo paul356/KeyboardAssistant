@@ -62,10 +62,12 @@ class PasswordBackupExportTest {
             records = listOf(record1, record2),
             corruptNames = listOf("Bad One", "Bad Two", "Bad Three")
         )
+        val revision = 12345678901234567890UL
         val json = PasswordBackupExport.buildPayload(
             state = state,
             deviceName = "KB \"A\"\n\\B",
             exportedAt = "2026-12-26T13:14:15Z",
+            vaultRevision = revision,
             base64 = base64
         )
         assertNotNull(json)
@@ -76,7 +78,8 @@ class PasswordBackupExportTest {
         val keys = keyRegex.findAll(output).map { it.groupValues[1] }.toList()
         assertEquals(
             listOf(
-                "format", "version", "exported_at", "device", "vault_meta", "records",
+                "format", "version", "vault_revision", "exported_at", "device",
+                "vault_meta", "records",
                 "name", "nonce", "ciphertext", "tag", "raw_record",
                 "name", "nonce", "ciphertext", "tag", "raw_record"
             ),
@@ -87,7 +90,8 @@ class PasswordBackupExportTest {
         val keySet = keys.toSet()
         assertEquals(
             setOf(
-                "format", "version", "exported_at", "device", "vault_meta", "records",
+                "format", "version", "vault_revision", "exported_at", "device",
+                "vault_meta", "records",
                 "name", "nonce", "ciphertext", "tag", "raw_record"
             ),
             keySet
@@ -102,7 +106,8 @@ class PasswordBackupExportTest {
 
         // Header field values and escaping.
         assertTrue(output.contains("\"format\": \"esp32_keyboard_password_backup\""))
-        assertTrue(output.contains("\"version\": 2,"))
+        assertTrue(output.contains("\"version\": 3,"))
+        assertTrue(output.contains("\"vault_revision\": 12345678901234567890,"))
         assertTrue(output.contains("\"exported_at\": \"2026-12-26T13:14:15Z\""))
         assertTrue(output.contains("\"device\": \"KB \\\"A\\\"\\n\\\\B\""))
         assertTrue(output.contains("\"name\": \"a\\\"b\\\\c\""))
@@ -134,15 +139,20 @@ class PasswordBackupExportTest {
             state = PasswordsUiState.Empty(meta),
             deviceName = "Keyboard",
             exportedAt = "2026-12-26T13:14:15Z",
+            vaultRevision = 7UL,
             base64 = base64
         )
         assertNotNull(json)
-        assertTrue(json!!.contains("\"version\": 2,"))
+        assertTrue(json!!.contains("\"version\": 3,"))
+        assertTrue(json.contains("\"vault_revision\": 7,"))
         assertTrue(json.contains("\"records\": []"))
         assertFalse(json.contains("\"id\""))
         val keys = Regex("\"([a-z_]+)\":").findAll(json).map { it.groupValues[1] }.toList()
         assertEquals(
-            listOf("format", "version", "exported_at", "device", "vault_meta", "records"),
+            listOf(
+                "format", "version", "vault_revision", "exported_at", "device",
+                "vault_meta", "records"
+            ),
             keys
         )
         assertArrayEquals(metaBytes, Base64.getDecoder().decode(extractString(json, "vault_meta")))
@@ -161,6 +171,7 @@ class PasswordBackupExportTest {
             ),
             deviceName = "Keyboard",
             exportedAt = "2026-12-26T13:14:15Z",
+            vaultRevision = 9UL,
             base64 = base64
         )!!
         val names = Regex("\"name\": \"([^\"]+)\"").findAll(json)
@@ -191,6 +202,7 @@ class PasswordBackupExportTest {
                     state = state,
                     deviceName = "Keyboard",
                     exportedAt = "2026-12-26T13:14:15Z",
+                    vaultRevision = 1UL,
                     base64 = base64
                 )
             )
@@ -201,6 +213,7 @@ class PasswordBackupExportTest {
                 PasswordsUiState.Empty(meta),
                 "Keyboard",
                 "2026-12-26T13:14:15Z",
+                1UL,
                 base64
             )
         )
@@ -212,6 +225,7 @@ class PasswordBackupExportTest {
             state = PasswordsUiState.Empty(buildValidMeta()),
             deviceName = "键盘",
             exportedAt = "2026-12-26T13:14:15Z",
+            vaultRevision = 1UL,
             base64 = base64
         )!!
         val bytes = json.toByteArray(Charsets.UTF_8)

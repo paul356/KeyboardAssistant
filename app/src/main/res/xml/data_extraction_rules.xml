@@ -5,11 +5,13 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- Local encrypted vault snapshots are excluded from cloud backup. -->
+        <!-- Local encrypted vault snapshots/caches are excluded from cloud backup. -->
         <exclude domain="file" path="vault-backup"/>
+        <exclude domain="file" path="vault-cache"/>
     </cloud-backup>
     <device-transfer>
-        <!-- Local encrypted vault snapshots are excluded from device transfer. -->
+        <!-- Local encrypted vault snapshots/caches are excluded from device transfer. -->
         <exclude domain="file" path="vault-backup"/>
+        <exclude domain="file" path="vault-cache"/>
     </device-transfer>
 </data-extraction-rules>
