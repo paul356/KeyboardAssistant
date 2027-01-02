@@ -11,7 +11,7 @@ Changes are synced back to the keyboard over BLE.
 - View and edit key mappings across multiple layers
 - Manage macros
 - Persist layout changes to the keyboard via BLE GATT
-- Passwords tab for listing/exporting the encrypted vault and managing records by name
+- Passwords tab for listing/exporting the encrypted vault, automatic App-private encrypted snapshots, and managing records by name
 
 ## Passwords tab: encrypted vault management and backup
 
@@ -88,10 +88,31 @@ outcome requires a successful Refresh before any further management command.
 Failed authentication uses the keyboard's shared lockout and shows the remaining
 lockout seconds for both BAD_AUTH and LOCKED.
 
+### Local automatic backup
+
+After every successful vault refresh/sync (or successful management reload), the
+App automatically saves one encrypted snapshot in App-private storage under its
+own files directory; no file picker or storage permission is involved. The
+Passwords tab shows a concise status such as `Local backup saved · 3 records ·
+<timestamp>`, or a non-blocking failure notice keeping the previous valid
+snapshot when a write fails. The snapshot wraps the same v2 backup payload as
+explicit export plus local metadata (`local_snapshot_schema`, `saved_at`,
+`record_count`, `device`, `payload_schema_version`, `payload`) and is replaced
+atomically via a temp file + rename.
+
+The local snapshot contains encrypted records and plaintext record names,
+device names and timestamps only; it never contains plaintext passwords or the
+local unlock password, and saving it never prompts for or uses the local
+password. Clearing App data or uninstalling the App removes the local snapshot;
+files you explicitly exported remain in the location you chose. Automatic
+saves never write to public storage or open a document picker, and the local
+snapshot is not imported/restored automatically (restoring backups remains
+unsupported).
+
 ### Backup export
 
-**Export Backup** opens the Android Storage Access Framework document picker so
-you choose the destination file (suggested name
+**Export Backup** explicitly opens the Android Storage Access Framework
+document picker so you choose the destination file (suggested name
 `esp32-keyboard-password-backup-YYYYMMDD-HHmmss.json`). The exported UTF-8 JSON
 contains the exact 84-byte vault metadata blob and each valid record's encrypted
 fields, Base64-encoded:
@@ -142,7 +163,8 @@ passwords, and does not store local passwords or manual secrets. Transient
 password fields are masked/cleared after send or cancel, and command/frame byte
 arrays are zeroed after use. There is no input/typing-to-host action and no
 keyboard Report Target switching in the App; on-device Input Password remains a
-keyboard-only feature. No new permissions or storage are added.
+keyboard-only feature. No new permissions or external storage are added; only
+the App-private local snapshot file is stored by the App.
 
 ## Troubleshooting: firmware upgrades and a stale Bluetooth GATT cache
 

@@ -110,6 +110,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _passwordsExporting = MutableStateFlow(false)
     val passwordsExporting = _passwordsExporting.asStateFlow()
 
+    private val localBackupCoordinator = PasswordVaultLocalBackupCoordinator(
+        store = PasswordBackupLocalStore(application.filesDir),
+        base64 = Base64TextEncoder { bytes ->
+            AndroidBase64.encodeToString(bytes, AndroidBase64.NO_WRAP)
+        }
+    )
+
+    private val _localBackupStatus = MutableStateFlow<LocalBackupStatus>(LocalBackupStatus.None)
+    val localBackupStatus = _localBackupStatus.asStateFlow()
+
     private val _passwordAdminSupported = MutableStateFlow(false)
     val passwordAdminSupported = _passwordAdminSupported.asStateFlow()
 
@@ -138,6 +148,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Load saved layouts
         loadSavedLayouts()
+
+        // Load last local encrypted backup status (app-private snapshot)
+        _localBackupStatus.value = localBackupCoordinator.loadStatus()
 
         // Observe BLE connection state
         viewModelScope.launch {
@@ -1224,7 +1237,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            _passwordsState.value = PasswordVaultStateReducer.fromVaultResult(result)
+            val nextState = PasswordVaultStateReducer.fromVaultResult(result)
+            _passwordsState.value = nextState
             if (result is VaultReadResult.Unsupported) {
                 _passwordAdminSupported.value = false
             } else {
@@ -1234,6 +1248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _passwordManagementState.value =
                     PasswordManagementReducer.onRefreshCompleted(_passwordManagementState.value)
             }
+            scheduleLocalVaultBackup(nextState)
         }
     }
 
@@ -1517,6 +1532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         generation: Int
     ) {
         var reloadedOk = true
+        var reloadedNextState: PasswordsUiState? = null
         val requiresReload = outcome is PasswordAdminOutcome.Completed &&
             PasswordManagementPolicy.requiresReload(opcode, outcome.result.status)
         if (requiresReload) {
@@ -1529,12 +1545,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (generation != passwordAdminGeneration) return
             val reloadedState = PasswordVaultStateReducer.fromVaultResult(result)
-            _passwordsState.value = PasswordManagementFlow.nextVaultState(
+            val nextState = PasswordManagementFlow.nextVaultState(
                 current = _passwordsState.value,
                 opcode = opcode,
                 outcome = outcome,
                 reloadedState = reloadedState
             )
+            _passwordsState.value = nextState
+            reloadedNextState = nextState
             _passwordAdminSupported.value = bleService.isPasswordAdminSupported()
             reloadedOk = result is VaultReadResult.Uninitialized ||
                 result is VaultReadResult.Empty ||
@@ -1548,6 +1566,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reloadedOk = reloadedOk
         )
         passwordAdminJob = null
+        val nextState = reloadedNextState
+        if (requiresReload &&
+            nextState != null &&
+            PasswordVaultLocalBackupPolicy.isEligibleAfterAdminReload(reloadedOk, nextState)
+        ) {
+            scheduleLocalVaultBackup(nextState)
+        }
     }
 
     /**
@@ -1565,17 +1590,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val state = _passwordsState.value
-        val deviceName = (_keyboardState.value.bleConnectionState as? BleConnectionState.Connected)
-            ?.deviceName
-            ?: _syncTargetDeviceName.value
-            ?: "Unknown Device"
-        val payload = PasswordBackupExport.buildPayload(
+        val deviceName = passwordBackupDeviceName()
+        val payload = localBackupCoordinator.buildPayload(
             state = state,
             deviceName = deviceName,
-            exportedAt = PasswordBackupExport.exportTimestamp(),
-            base64 = Base64TextEncoder { bytes ->
-                AndroidBase64.encodeToString(bytes, AndroidBase64.NO_WRAP)
-            }
+            exportedAt = PasswordBackupExport.exportTimestamp()
         )
         if (payload == null) {
             showUserMessage("Password backup is not available")
@@ -1608,6 +1627,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showUserMessage("Password backup saved: $fileName")
             } else {
                 showUserMessage("Password backup export failed: $fileName")
+            }
+        }
+    }
+
+    private fun passwordBackupDeviceName(): String {
+        return (_keyboardState.value.bleConnectionState as? BleConnectionState.Connected)
+            ?.deviceName
+            ?: _syncTargetDeviceName.value
+            ?: "Unknown Device"
+    }
+
+    /**
+     * Schedules an App-private encrypted snapshot after a valid vault state
+     * update. Never uses SAF/ContentResolver and never blocks vault controls;
+     * failures keep the previous snapshot and surface non-blocking status.
+     */
+    private fun scheduleLocalVaultBackup(state: PasswordsUiState) {
+        if (!PasswordVaultLocalBackupPolicy.isEligible(state)) {
+            return
+        }
+        val deviceName = passwordBackupDeviceName()
+        val savedAt = PasswordBackupExport.exportTimestamp()
+        val token = localBackupCoordinator.nextToken()
+        viewModelScope.launch {
+            val result = localBackupCoordinator.saveSerialized(
+                token = token,
+                state = state,
+                deviceName = deviceName,
+                savedAt = savedAt
+            )
+            if (result is LocalBackupResult.Failed) {
+                Log.w(TAG, "Local password backup failed: ${result.errorClassName}")
+            }
+            if (localBackupCoordinator.isLatestToken(token)) {
+                _localBackupStatus.value =
+                    LocalBackupStatusReducer.apply(_localBackupStatus.value, result)
             }
         }
     }
