@@ -117,6 +117,7 @@ class PasswordImportFlowTest {
         entry: VaultCacheEntry? = entry(revision = 10UL),
         address: String? = addressA,
         restorePortAvailable: Boolean = false,
+        restoreRequiresRefresh: Boolean = false,
         loading: Boolean = false,
         busy: Boolean = false,
         exporting: Boolean = false
@@ -131,7 +132,8 @@ class PasswordImportFlowTest {
         loading = loading,
         busy = busy,
         exporting = exporting,
-        restorePortAvailable = restorePortAvailable
+        restorePortAvailable = restorePortAvailable,
+        restoreRequiresRefresh = restoreRequiresRefresh
     )
 
     private fun entry(
@@ -336,7 +338,9 @@ class PasswordImportFlowTest {
     }
 
     @Test
-    fun importFailureKeepsCacheAndLegacySnapshotAndDoesNotTouchPorts() = runBlocking {
+    fun importFailureKeepsCacheAndLegacySnapshotAndRejectsBlockedGates() = runBlocking {
+        // Keyboard import touches only the local cache/legacy stores; coordinator
+        // importBackup has no BLE/restore/export port parameter.
         val root = newRoot()
         val coordinator = coordinator(root)
         val cacheStore = PasswordVaultCacheStore(root)
@@ -487,6 +491,21 @@ class PasswordImportFlowTest {
         assertFalse(PasswordRestoreFlow.isValid(confirmation, allowed, addressA, false, exporting = true))
         assertFalse(PasswordRestoreFlow.isValid(
             confirmation,
+            allowed,
+            addressA,
+            managementBusy = false,
+            exporting = false,
+            managementRequiresRefresh = true
+        ))
+        assertFalse(PasswordRestoreFlow.isValid(
+            confirmation,
+            allowed.copy(restoreRequiresRefresh = true),
+            addressA,
+            false,
+            false
+        ))
+        assertFalse(PasswordRestoreFlow.isValid(
+            confirmation,
             allowed.copy(keyboard = KeyboardSyncState.initialized(11UL)),
             addressA, false, false
         ))
@@ -510,6 +529,12 @@ class PasswordImportFlowTest {
         ) is VaultSyncResolution.Rejected)
         assertNull(PasswordRestoreFlow.buildConfirmation(
             allowed.copy(restorePortAvailable = false), addressA, "Keyboard"
+        ))
+        assertNull(PasswordRestoreFlow.buildConfirmation(
+            allowed.copy(restoreRequiresRefresh = true), addressA, "Keyboard"
+        ))
+        assertNull(PasswordRestoreFlow.buildConfirmation(
+            allowed, addressA, "Keyboard", managementRequiresRefresh = true
         ))
         assertNull(PasswordRestoreFlow.buildConfirmation(
             allowed.copy(keyboard = KeyboardSyncState.initialized(12UL)), addressA, "Keyboard"
@@ -557,15 +582,9 @@ class PasswordImportFlowTest {
         assertTrue(stale.requestRefresh)
         assertTrue(stale.detail!!.contains("kept its old vault"))
 
-        for (status in listOf(
-            PasswordRestoreStatus.REVISION_REQUIRED,
-            PasswordRestoreStatus.FULL,
-            PasswordRestoreStatus.NOT_ACTIVE,
-            PasswordRestoreStatus.SEQUENCE,
-            PasswordRestoreStatus.INCOMPLETE,
-            PasswordRestoreStatus.INTERNAL,
-            PasswordRestoreStatus.BUSY
-        )) {
+        for (status in PasswordRestoreStatus.entries.filter {
+            it != PasswordRestoreStatus.REVISION_STALE
+        }) {
             val notice = PasswordRestoreFlow.noticeForOutcome(
                 PasswordRestoreOutcome.Failed(
                     stage = PasswordRestoreStage.COMMIT,
@@ -577,7 +596,17 @@ class PasswordImportFlowTest {
                 refreshSucceeded = false
             )
             assertTrue("status=$status", notice.isError)
-            assertTrue(notice.message.isNotBlank())
+            assertTrue("status=$status", notice.message.isNotBlank())
+            assertTrue(
+                "status=$status detail=${notice.detail}",
+                notice.detail!!.contains("The keyboard kept its old vault")
+            )
+            assertFalse(notice.detail!!.contains("may have committed"))
+            assertEquals(
+                "status=$status",
+                status == PasswordRestoreStatus.INTERNAL || status == PasswordRestoreStatus.BUSY,
+                notice.requestRefresh
+            )
         }
 
         val transport = PasswordRestoreFlow.noticeForOutcome(
@@ -593,7 +622,10 @@ class PasswordImportFlowTest {
         )
         assertTrue(transport.isError)
         assertTrue(transport.requestRefresh)
-        assertTrue(transport.detail!!.contains("Refresh"))
+        assertTrue(transport.message.contains("unknown", ignoreCase = true))
+        assertTrue(transport.detail!!.contains("may have committed"))
+        assertTrue(transport.detail!!.contains("kept its old vault"))
+        assertTrue(transport.detail!!.contains(PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE))
 
         val cancelled = PasswordRestoreFlow.noticeForOutcome(
             PasswordRestoreOutcome.Cancelled("Password restore cancelled"),
@@ -602,6 +634,9 @@ class PasswordImportFlowTest {
         )
         assertTrue(cancelled.isError)
         assertTrue(cancelled.requestRefresh)
+        assertTrue(cancelled.message.contains("unknown", ignoreCase = true))
+        assertTrue(cancelled.detail!!.contains("may have committed"))
+        assertTrue(cancelled.detail!!.contains(PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE))
 
         val unsupported = PasswordRestoreFlow.noticeForOutcome(
             PasswordRestoreOutcome.Unsupported("no restore"),
@@ -615,7 +650,21 @@ class PasswordImportFlowTest {
     @Test
     fun onlyCommittedRestoreClearsPendingInCoordinator() = runBlocking {
         val root = newRoot()
-        val coordinator = coordinator(root)
+        var cacheWrites = 0
+        val countingOps = object : LocalBackupFileOps {
+            override fun ensureDirectory(directory: File) {
+                DefaultLocalBackupFileOps.ensureDirectory(directory)
+            }
+            override fun writeAndSync(file: File, bytes: ByteArray) {
+                cacheWrites++
+                DefaultLocalBackupFileOps.writeAndSync(file, bytes)
+            }
+            override fun replace(temp: File, target: File) {
+                cacheWrites++
+                DefaultLocalBackupFileOps.replace(temp, target)
+            }
+        }
+        val coordinator = coordinator(root, countingOps)
         val cacheStore = PasswordVaultCacheStore(root)
         val meta = buildValidMeta()
         val records = listOf(buildValidRecord("Alpha"))
@@ -635,8 +684,12 @@ class PasswordImportFlowTest {
         assertTrue(applied is VaultCacheOperationResult.Saved)
         assertEquals(11UL, (applied as VaultCacheOperationResult.Saved).entry.localRevision)
         assertTrue(applied.entry.localChangePending)
+        val cacheFile = cacheStore.entryFile(addressA)
+        val cacheBytesBefore = cacheFile.readBytes()
+        assertTrue(cacheWrites > 0)
+        cacheWrites = 0
 
-        // Failed restore leaves pending/cache unchanged.
+        // A known failure maps to no cache acceptance and leaves bytes/pending unchanged.
         val failingTransport = FakePasswordRestoreTransport(
             statusFor = { opcode ->
                 if (opcode == PasswordRestoreOpcodes.COMMIT) {
@@ -655,13 +708,49 @@ class PasswordImportFlowTest {
             )
         )
         assertTrue(failedOutcome is PasswordRestoreOutcome.Failed)
+        assertNull(PasswordRestoreFlow.acceptedRevision(failedOutcome))
+        assertFalse(PasswordRestoreFlow.outcomeRequiresRefresh(failedOutcome))
+        assertEquals(0, cacheWrites)
+        assertArrayEquals(cacheBytesBefore, cacheFile.readBytes())
         val unchanged = (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
         assertTrue(unchanged.localChangePending)
         assertEquals(11UL, unchanged.localRevision)
 
-        // Only COMMIT OK permits markAcceptedByKeyboard, which clears pending and keeps A.
-        val successTransport = FakePasswordRestoreTransport()
-        val success = PasswordRestoreClient(successTransport).restore(
+        // Unknown outcomes also never produce a cache acceptance revision.
+        val unknownTransport = FakePasswordRestoreTransport(
+            writeFailureFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.META) {
+                    PasswordRestoreException.Timeout("timeout")
+                } else {
+                    null
+                }
+            }
+        )
+        val unknownOutcome = PasswordRestoreClient(unknownTransport).restore(
+            PasswordRestoreRequest(
+                revision = 11UL,
+                meta = meta,
+                records = records,
+                keyboardRevision = 10UL
+            )
+        )
+        assertTrue(unknownOutcome is PasswordRestoreOutcome.Failed)
+        assertTrue(PasswordRestoreFlow.outcomeRequiresRefresh(unknownOutcome))
+        assertNull(PasswordRestoreFlow.acceptedRevision(unknownOutcome))
+        assertEquals(0, cacheWrites)
+        assertArrayEquals(cacheBytesBefore, cacheFile.readBytes())
+
+        // Wrong accepted revision is rejected by coordinator and cannot clear pending or change A.
+        val wrong = coordinator.markAcceptedByKeyboard(addressA, 12UL, Dispatchers.Unconfined)
+        assertTrue(wrong is VaultCacheOperationResult.Rejected)
+        assertEquals(0, cacheWrites)
+        val afterWrong = (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
+        assertEquals(11UL, afterWrong.localRevision)
+        assertTrue(afterWrong.localChangePending)
+        assertArrayEquals(cacheBytesBefore, cacheFile.readBytes())
+
+        // Only COMMIT OK yields acceptedRevision, clears pending, and keeps A.
+        val success = PasswordRestoreClient(FakePasswordRestoreTransport()).restore(
             PasswordRestoreRequest(
                 revision = 11UL,
                 meta = meta,
@@ -671,16 +760,16 @@ class PasswordImportFlowTest {
         )
         assertTrue(success is PasswordRestoreOutcome.Committed)
         assertEquals(11UL, (success as PasswordRestoreOutcome.Committed).revision)
+        val acceptedRevision = PasswordRestoreFlow.acceptedRevision(success)
+        assertEquals(11UL, acceptedRevision)
         val accepted = coordinator.markAcceptedByKeyboard(
-            addressA, success.revision, Dispatchers.Unconfined
+            addressA, acceptedRevision!!, Dispatchers.Unconfined
         )
         assertTrue(accepted is VaultCacheOperationResult.Saved)
         val acceptedEntry = (accepted as VaultCacheOperationResult.Saved).entry
         assertEquals(11UL, acceptedEntry.localRevision)
         assertFalse(acceptedEntry.localChangePending)
-        // Wrong accepted revision still cannot clear pending or change A.
-        assertEquals(11UL, (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry.localRevision)
-        assertFalse((cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry.localChangePending)
+        assertTrue(cacheWrites > 0)
     }
 
     @Test
@@ -693,5 +782,407 @@ class PasswordImportFlowTest {
         val empty = entry(revision = 12UL).copy(records = emptyList())
         val emptyState = PasswordVaultStateReducer.fromCacheEntry(empty)
         assertTrue(emptyState is PasswordsUiState.Empty)
+    }
+
+    @Test
+    fun readerReportsIoAndSecurityFailuresAndAlwaysClosesStream() {
+        var ioClosed = false
+        val ioStream = object : InputStream() {
+            override fun read(): Int = throw IOException("disk read failed")
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                throw IOException("disk read failed")
+            override fun close() {
+                ioClosed = true
+            }
+        }
+        val ioResult = PasswordImportFileReader.readUtf8(ioStream)
+        assertTrue(ioResult is PasswordImportReadResult.Failure)
+        ioResult as PasswordImportReadResult.Failure
+        assertTrue(ioResult.message.contains("Unable to read backup file"))
+        assertTrue(ioResult.message.contains("disk read failed"))
+        assertTrue(ioClosed)
+
+        var securityClosed = false
+        val securityStream = object : InputStream() {
+            override fun read(): Int = throw SecurityException("denied")
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                throw SecurityException("denied")
+            override fun close() {
+                securityClosed = true
+            }
+        }
+        val securityResult = PasswordImportFileReader.readUtf8(securityStream)
+        assertTrue(securityResult is PasswordImportReadResult.Failure)
+        securityResult as PasswordImportReadResult.Failure
+        assertTrue(securityResult.message.contains("permission denied"))
+        assertTrue(securityClosed)
+    }
+
+    @Test
+    fun exactImportGuidanceAndConfirmationConstantsMatchRequiredText() {
+        assertEquals("请先同步键盘密码库后再导入 JSON", IMPORT_REQUIRES_SYNC_MESSAGE)
+        assertEquals(
+            "将使用导入的 JSON 文件内容替换当前的安全密码设置。",
+            IMPORT_OVERWRITE_CONFIRMATION_MESSAGE
+        )
+        assertEquals(IMPORT_REQUIRES_SYNC_MESSAGE, PasswordImportFlow.requiresSyncMessage())
+        assertEquals(
+            IMPORT_OVERWRITE_CONFIRMATION_MESSAGE,
+            PasswordImportFlow.overwriteConfirmationMessage()
+        )
+    }
+
+    @Test
+    fun managementRefreshBlocksImportAndConfirmReasonsAreSpecific() {
+        val parsed = PasswordBackupParser.parse(v3Json())
+        val allowed = snapshot()
+        val pending = PasswordImportFlow.beginPending(allowed, parsed, false, false)!!
+        assertTrue(PasswordImportFlow.isConfirmable(pending, allowed, addressA, false, false))
+
+        assertNull(
+            PasswordImportFlow.beginPending(
+                allowed, parsed, managementBusy = false, exporting = false,
+                managementRequiresRefresh = true
+            )
+        )
+        assertFalse(PasswordImportFlow.isConfirmable(
+            pending, allowed, addressA, false, false, managementRequiresRefresh = true
+        ))
+        assertNull(PasswordImportFlow.onRefreshRequiredChanged(pending, true))
+        assertEquals(pending, PasswordImportFlow.onRefreshRequiredChanged(pending, false))
+        assertNull(
+            PasswordImportFlow.onStateChanged(
+                pending, allowed, addressA,
+                managementBusy = false,
+                managementRequiresRefresh = true,
+                exporting = false
+            )
+        )
+
+        val requiresRefresh = PasswordImportFlow.confirmBlockReason(
+            pending, allowed, addressA, false, false, managementRequiresRefresh = true
+        )
+        assertTrue(requiresRefresh is ImportConfirmBlockReason.RequiresRefresh)
+        assertEquals(PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE, requiresRefresh!!.message)
+        assertEquals(requiresRefresh.message, requiresRefresh.toOutcome().message)
+        assertFalse(
+            PasswordManagementReducer.onRefreshCompleted(
+                PasswordManagementUiState(requiresRefresh = true)
+            ).requiresRefresh
+        )
+
+        val managementBusy = PasswordImportFlow.confirmBlockReason(
+            pending, allowed, addressA, managementBusy = true, exporting = false
+        )
+        assertTrue(managementBusy is ImportConfirmBlockReason.ManagementBusy)
+        assertTrue(managementBusy!!.message.contains("management"))
+
+        val exporting = PasswordImportFlow.confirmBlockReason(
+            pending, allowed, addressA, managementBusy = false, exporting = true
+        )
+        assertTrue(exporting is ImportConfirmBlockReason.ExportBusy)
+        assertTrue(exporting!!.message.contains("export"))
+
+        val snapshotExporting = PasswordImportFlow.confirmBlockReason(
+            pending, allowed.copy(exporting = true), addressA, false, false
+        )
+        assertTrue(snapshotExporting is ImportConfirmBlockReason.ExportBusy)
+
+        val loading = PasswordImportFlow.confirmBlockReason(
+            pending, allowed.copy(loading = true), addressA, false, false
+        )
+        assertEquals(
+            ImportConfirmBlockReason.Gate(ImportGateReason.BUSY),
+            loading
+        )
+        val busy = PasswordImportFlow.confirmBlockReason(
+            pending, allowed.copy(busy = true), addressA, false, false
+        )
+        assertEquals(
+            ImportConfirmBlockReason.Gate(ImportGateReason.BUSY),
+            busy
+        )
+
+        val targetChanged = PasswordImportFlow.confirmBlockReason(
+            pending, allowed, addressB, false, false
+        )
+        assertTrue(targetChanged is ImportConfirmBlockReason.TargetChanged)
+        val targetNull = PasswordImportFlow.confirmBlockReason(
+            pending, allowed, null, false, false
+        )
+        assertTrue(targetNull is ImportConfirmBlockReason.TargetChanged)
+        val snapshotTargetChanged = PasswordImportFlow.confirmBlockReason(
+            pending, allowed.copy(address = addressB), addressA, false, false
+        )
+        assertTrue(snapshotTargetChanged is ImportConfirmBlockReason.TargetChanged)
+
+        val cacheChanged = PasswordImportFlow.confirmBlockReason(
+            pending,
+            snapshot(entry = entry(revision = 11UL)),
+            addressA,
+            false,
+            false
+        )
+        assertTrue(cacheChanged is ImportConfirmBlockReason.CacheChanged)
+        assertTrue(cacheChanged!!.message.contains("cache changed", ignoreCase = true))
+
+        val disconnected = PasswordImportFlow.confirmBlockReason(
+            pending,
+            allowed.copy(keyboard = KeyboardSyncState.Disconnected),
+            addressA,
+            false,
+            false
+        )
+        assertEquals(
+            ImportConfirmBlockReason.Gate(ImportGateReason.DISCONNECTED),
+            disconnected
+        )
+        assertEquals(
+            PasswordImportFlow.gateBlockedMessage(ImportGateReason.DISCONNECTED),
+            disconnected!!.message
+        )
+        assertNull(PasswordImportFlow.confirmBlockReason(
+            pending, allowed, addressA, false, false
+        ))
+        assertTrue(PasswordImportFlow.confirmBlockReason(
+            null, allowed, addressA, false, false
+        ) is ImportConfirmBlockReason.Missing)
+    }
+
+    @Test
+    fun proactiveFlowHelpersClearDialogsOnEveryGuardChange() {
+        val parsed = PasswordBackupParser.parse(v3Json())
+        val allowed = snapshot()
+        val pending = PasswordImportFlow.beginPending(allowed, parsed, false, false)!!
+        assertEquals(pending, PasswordImportFlow.onStateChanged(
+            pending, allowed, addressA, false, false, false
+        ))
+        assertNull(PasswordImportFlow.onTargetChanged(pending, addressB))
+        assertNull(PasswordImportFlow.onDisconnected(pending))
+        assertNull(PasswordImportFlow.onBusyChanged(pending, true))
+        assertNull(PasswordImportFlow.onCacheChanged(
+            pending, allowed.copy(address = addressB)
+        ))
+        assertNull(PasswordImportFlow.onCacheChanged(
+            pending, snapshot(entry = entry(revision = 11UL))
+        ))
+        assertNull(PasswordImportFlow.onGateChanged(
+            pending, allowed.copy(keyboard = KeyboardSyncState.Disconnected)
+        ))
+        assertEquals(pending, PasswordImportFlow.onGateChanged(pending, allowed))
+        for (blocked in listOf(
+            allowed.copy(keyboard = KeyboardSyncState.Disconnected),
+            allowed.copy(loading = true),
+            allowed.copy(busy = true),
+            allowed.copy(exporting = true),
+            allowed.copy(keyboard = KeyboardSyncState.initialized(11UL)),
+            allowed.copy(address = addressB)
+        )) {
+            assertNull(PasswordImportFlow.onStateChanged(
+                pending, blocked, addressA, false, false, false
+            ))
+        }
+        assertNull(PasswordImportFlow.onStateChanged(
+            pending, allowed, addressA, managementBusy = true,
+            managementRequiresRefresh = false, exporting = false
+        ))
+        assertNull(PasswordImportFlow.onStateChanged(
+            pending, allowed, addressA, managementBusy = false,
+            managementRequiresRefresh = true, exporting = false
+        ))
+        assertNull(PasswordImportFlow.onStateChanged(
+            pending, allowed, addressA, managementBusy = false,
+            managementRequiresRefresh = false, exporting = true
+        ))
+        assertNull(PasswordImportFlow.onStateChanged(
+            pending, allowed, addressB, false, false, false
+        ))
+
+        val restoreAllowed = snapshot(
+            keyboard = KeyboardSyncState.initialized(10UL),
+            entry = entry(revision = 11UL, pending = true),
+            restorePortAvailable = true
+        )
+        val confirmation = PasswordRestoreFlow.buildConfirmation(
+            restoreAllowed, addressA, "Keyboard"
+        )!!
+        assertEquals(
+            confirmation,
+            PasswordRestoreFlow.onStateChanged(
+                confirmation, restoreAllowed, addressA, false, false, false
+            )
+        )
+        assertNull(PasswordRestoreFlow.onTargetChanged(confirmation, addressB))
+        assertNull(PasswordRestoreFlow.onDisconnected(confirmation))
+        assertNull(PasswordRestoreFlow.onBusyChanged(confirmation, true))
+        val restoreGuards = listOf(
+            restoreAllowed.copy(restorePortAvailable = false),
+            restoreAllowed.copy(restoreRequiresRefresh = true),
+            restoreAllowed.copy(keyboard = KeyboardSyncState.Disconnected),
+            restoreAllowed.copy(loading = true),
+            restoreAllowed.copy(busy = true),
+            restoreAllowed.copy(exporting = true),
+            restoreAllowed.copy(
+                cache = VaultCacheReadResult.Loaded(entry(revision = 10UL))
+            ),
+            restoreAllowed.copy(keyboard = KeyboardSyncState.initialized(12UL)),
+            restoreAllowed.copy(keyboard = KeyboardSyncState.initialized(11UL))
+        )
+        for (blocked in restoreGuards) {
+            assertNull(PasswordRestoreFlow.onStateChanged(
+                confirmation, blocked, addressA, false, false, false
+            ))
+        }
+        assertNull(PasswordRestoreFlow.onStateChanged(
+            confirmation, restoreAllowed, addressB, false, false, false
+        ))
+        assertNull(PasswordRestoreFlow.onStateChanged(
+            confirmation, restoreAllowed, addressA, managementBusy = true,
+            managementRequiresRefresh = false, exporting = false
+        ))
+        assertNull(PasswordRestoreFlow.onStateChanged(
+            confirmation, restoreAllowed, addressA, managementBusy = false,
+            managementRequiresRefresh = true, exporting = false
+        ))
+        assertNull(PasswordRestoreFlow.onStateChanged(
+            confirmation, restoreAllowed, addressA, managementBusy = false,
+            managementRequiresRefresh = false, exporting = true
+        ))
+    }
+
+    @Test
+    fun restoreRefreshGateSetsPersistsClearsAndBlocksRetry() {
+        val allowed = snapshot(
+            keyboard = KeyboardSyncState.initialized(10UL),
+            entry = entry(revision = 11UL, pending = true),
+            restorePortAvailable = true
+        )
+        val confirmation = PasswordRestoreFlow.buildConfirmation(
+            allowed, addressA, "Keyboard"
+        )!!
+        val flagged = PasswordVaultSyncStateReducer.onRestoreRequiresRefresh(allowed, true)
+        assertTrue(flagged.restoreRequiresRefresh)
+        assertTrue(PasswordRestoreFlow.requiresRefresh(flagged, managementRequiresRefresh = false))
+        assertTrue(PasswordRestoreFlow.requiresRefresh(allowed, managementRequiresRefresh = true))
+        assertFalse(PasswordRestoreFlow.requiresRefresh(allowed, managementRequiresRefresh = false))
+        assertNull(PasswordRestoreFlow.buildConfirmation(flagged, addressA, "Keyboard"))
+        assertFalse(PasswordRestoreFlow.isValid(confirmation, flagged, addressA, false, false))
+        assertNull(PasswordRestoreFlow.onStateChanged(
+            confirmation, flagged, addressA, false, false, false
+        ))
+        val flaggedUi = PasswordVaultSyncStatusFormatter.format(flagged)
+        assertTrue(flaggedUi.showRestoreFromLocal)
+        assertFalse(flaggedUi.restoreEnabled)
+        assertEquals(
+            PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE,
+            flaggedUi.restoreExplanation
+        )
+
+        assertTrue(PasswordRestoreFlow.outcomeRequiresRefresh(
+            PasswordRestoreOutcome.Failed(
+                PasswordRestoreStage.COMMIT, null, "unknown", requiresRefresh = true
+            )
+        ))
+        assertTrue(PasswordRestoreFlow.outcomeRequiresRefresh(
+            PasswordRestoreOutcome.Cancelled("cancelled")
+        ))
+        assertFalse(PasswordRestoreFlow.outcomeRequiresRefresh(
+            PasswordRestoreOutcome.Failed(
+                PasswordRestoreStage.COMMIT,
+                PasswordRestoreStatus.INCOMPLETE,
+                "incomplete",
+                requiresRefresh = false
+            )
+        ))
+        assertFalse(PasswordRestoreFlow.outcomeRequiresRefresh(
+            PasswordRestoreOutcome.Unsupported("unsupported")
+        ))
+        assertFalse(PasswordRestoreFlow.outcomeRequiresRefresh(
+            PasswordRestoreOutcome.Committed(1, 11UL)
+        ))
+
+        // Only a successful vault reload/sync clears the flag; target change also resets it.
+        assertTrue(PasswordVaultSyncStateReducer.onBusy(flagged, true).restoreRequiresRefresh)
+        assertTrue(PasswordVaultSyncStateReducer.onBusy(flagged, false).restoreRequiresRefresh)
+        assertTrue(PasswordVaultSyncStateReducer.onCacheUpdated(
+            flagged,
+            VaultCacheReadResult.Loaded(entry(revision = 11UL, pending = true))
+        ).restoreRequiresRefresh)
+        assertTrue(PasswordVaultSyncStateReducer.onDisconnected(flagged).restoreRequiresRefresh)
+        assertTrue(PasswordVaultSyncStateReducer.onNotSynced(flagged).restoreRequiresRefresh)
+        assertFalse(PasswordVaultSyncStateReducer.onTargetChanged(
+            flagged, addressB
+        ).restoreRequiresRefresh)
+        val reloaded = PasswordVaultSyncStateReducer.onKeyboardSynced(
+            current = flagged,
+            keyboard = KeyboardSyncState.initialized(10UL),
+            cache = VaultCacheReadResult.Loaded(entry(revision = 11UL, pending = true)),
+            legacySnapshot = LegacySnapshotReadResult.Missing,
+            address = addressA
+        )
+        assertFalse(reloaded.restoreRequiresRefresh)
+        assertNotNull(PasswordRestoreFlow.buildConfirmation(reloaded, addressA, "Keyboard"))
+        assertTrue(PasswordRestoreFlow.isValid(confirmation, reloaded, addressA, false, false))
+    }
+
+    @Test
+    fun noVaultRestoreRequiresPositiveRevisionAndValidatesNullKeyboardRevision() {
+        val zeroEntry = entry(revision = 0UL, pending = false)
+        val zeroSnapshot = snapshot(
+            keyboard = KeyboardSyncState.noVault(),
+            entry = zeroEntry,
+            restorePortAvailable = true
+        )
+        assertEquals(
+            PasswordVaultSyncDecision.PromptRestoreLocal,
+            zeroSnapshot.decision
+        )
+        assertTrue(PasswordVaultSyncResolver.restoreKeyboardFromLocal(
+            zeroSnapshot.engineInput, true
+        ) is VaultSyncResolution.Rejected)
+        assertNull(PasswordRestoreFlow.buildConfirmation(
+            zeroSnapshot, addressA, "Keyboard"
+        ))
+        val zeroUi = PasswordVaultSyncStatusFormatter.format(zeroSnapshot)
+        assertTrue(zeroUi.showRestoreFromLocal)
+        assertFalse(zeroUi.restoreEnabled)
+        assertTrue(zeroUi.restoreExplanation!!.contains("greater than 0"))
+
+        val positiveEntry = entry(revision = 2UL, pending = false)
+        val noVault = snapshot(
+            keyboard = KeyboardSyncState.noVault(),
+            entry = positiveEntry,
+            restorePortAvailable = true
+        )
+        val confirmation = PasswordRestoreFlow.buildConfirmation(
+            noVault, addressA, "Keyboard"
+        )
+        assertNotNull(confirmation)
+        confirmation!!
+        assertNull(confirmation.keyboardRevision)
+        assertTrue(confirmation.warningText().contains("no keyboard vault"))
+        assertTrue(PasswordRestoreFlow.isValid(confirmation, noVault, addressA, false, false))
+        assertTrue(PasswordRestoreFlow.isValid(
+            confirmation, noVault, addressA, false, false,
+            managementRequiresRefresh = false
+        ))
+        assertFalse(PasswordRestoreFlow.isValid(
+            confirmation, noVault, addressA, false, false,
+            managementRequiresRefresh = true
+        ))
+        assertFalse(PasswordRestoreFlow.isValid(
+            confirmation,
+            noVault.copy(restoreRequiresRefresh = true),
+            addressA,
+            false,
+            false
+        ))
+        assertTrue(PasswordVaultSyncStatusFormatter.format(noVault).restoreEnabled)
+        assertEquals(
+            confirmation,
+            PasswordRestoreFlow.onStateChanged(
+                confirmation, noVault, addressA, false, false, false
+            )
+        )
     }
 }

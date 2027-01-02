@@ -197,6 +197,11 @@ object PasswordVaultSyncResolver {
         val decision = PasswordVaultSyncEngine.evaluate(input)
         val entry = (input.cache as? VaultCacheReadResult.Loaded)?.entry
             ?: return VaultSyncResolution.Rejected("No local cache to restore")
+        if (entry.localRevision == 0UL) {
+            return VaultSyncResolution.Rejected(
+                "Local revision must be greater than 0 to restore the keyboard"
+            )
+        }
         return when (decision) {
             is PasswordVaultSyncDecision.ConflictLocalNewer -> {
                 if (!explicitConfirmation) {
@@ -374,7 +379,8 @@ data class PasswordVaultSyncSnapshot(
     val loading: Boolean = false,
     val busy: Boolean = false,
     val exporting: Boolean = false,
-    val restorePortAvailable: Boolean = false
+    val restorePortAvailable: Boolean = false,
+    val restoreRequiresRefresh: Boolean = false
 ) {
     val engineInput: PasswordVaultSyncInput
         get() = PasswordVaultSyncInput(
@@ -541,7 +547,8 @@ object PasswordVaultSyncStateReducer {
             legacyMigrationConfirmed = false,
             loading = true,
             busy = false,
-            exporting = false
+            exporting = false,
+            restoreRequiresRefresh = false
         )
     }
 
@@ -580,7 +587,8 @@ object PasswordVaultSyncStateReducer {
             cache = cache,
             legacySnapshot = legacySnapshot,
             legacyMigrationConfirmed = if (sameTarget) current.legacyMigrationConfirmed else false,
-            loading = false
+            loading = false,
+            restoreRequiresRefresh = false
         )
     }
 
@@ -616,6 +624,13 @@ object PasswordVaultSyncStateReducer {
     ): PasswordVaultSyncSnapshot {
         return current.copy(exporting = exporting)
     }
+
+    fun onRestoreRequiresRefresh(
+        current: PasswordVaultSyncSnapshot,
+        requiresRefresh: Boolean
+    ): PasswordVaultSyncSnapshot {
+        return current.copy(restoreRequiresRefresh = requiresRefresh)
+    }
 }
 
 data class PasswordVaultSyncStatusUi(
@@ -633,7 +648,8 @@ data class PasswordVaultSyncStatusUi(
 object PasswordVaultSyncStatusFormatter {
     private const val PENDING = "Local changes pending sync"
     private const val RESTORE_UNAVAILABLE =
-        "Keyboard restore writeback is not available in this build; the local cache is kept unchanged."
+        "Keyboard restore is not available: connect to a keyboard with E104/E105 support and " +
+            "refresh the vault. The local cache is kept unchanged."
 
     fun format(snapshot: PasswordVaultSyncSnapshot): PasswordVaultSyncStatusUi {
         val entry = snapshot.cacheEntry
@@ -818,42 +834,60 @@ object PasswordVaultSyncStatusFormatter {
                 showConfirmLegacyMigration = legacyRetirementPending
             )
 
-            is PasswordVaultSyncDecision.ConflictLocalNewer -> PasswordVaultSyncStatusUi(
-                title = "Local cache version ${decision.localRevision} is newer than " +
-                    "keyboard version ${decision.keyboardRevision}",
-                detail = listOfNotNull(
-                    "$PENDING. Choose Use keyboard version to replace the local cache, " +
-                        "or restore the keyboard from the local cache with explicit " +
-                        "confirmation. Nothing is pushed or overwritten automatically.",
-                    legacyRetirementNote()
-                ).joinToString(" "),
-                isError = true,
-                showUseKeyboardVersion = canUseKeyboardVersion,
-                showRestoreFromLocal = true,
-                restoreEnabled = snapshot.restorePortAvailable,
-                showConfirmLegacyMigration = legacyRetirementPending,
-                restoreExplanation = if (snapshot.restorePortAvailable) {
-                    "Explicit confirmation is required before writing the local cache to the keyboard."
-                } else {
-                    RESTORE_UNAVAILABLE
-                }
-            )
+            is PasswordVaultSyncDecision.ConflictLocalNewer -> {
+                val restoreReady = snapshot.restorePortAvailable &&
+                    !snapshot.restoreRequiresRefresh &&
+                    decision.localRevision > 0UL
+                PasswordVaultSyncStatusUi(
+                    title = "Local cache version ${decision.localRevision} is newer than " +
+                        "keyboard version ${decision.keyboardRevision}",
+                    detail = listOfNotNull(
+                        "$PENDING. Choose Use keyboard version to replace the local cache, " +
+                            "or restore the keyboard from the local cache with explicit " +
+                            "confirmation. Nothing is pushed or overwritten automatically.",
+                        legacyRetirementNote()
+                    ).joinToString(" "),
+                    isError = true,
+                    showUseKeyboardVersion = canUseKeyboardVersion,
+                    showRestoreFromLocal = true,
+                    restoreEnabled = restoreReady,
+                    showConfirmLegacyMigration = legacyRetirementPending,
+                    restoreExplanation = when {
+                        snapshot.restoreRequiresRefresh ->
+                            PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE
+                        decision.localRevision == 0UL ->
+                            "Local revision must be greater than 0 to restore the keyboard."
+                        snapshot.restorePortAvailable ->
+                            "Explicit confirmation is required before writing the local cache to the keyboard."
+                        else -> RESTORE_UNAVAILABLE
+                    }
+                )
+            }
 
-            PasswordVaultSyncDecision.PromptRestoreLocal -> PasswordVaultSyncStatusUi(
-                title = "Keyboard has no password vault · local cache version " +
-                    "${version ?: "?"}",
-                detail = buildString {
-                    if (pending) append("$PENDING. ")
-                    append("The local cache is kept unchanged; no automatic restore is performed.")
-                },
-                showRestoreFromLocal = true,
-                restoreEnabled = snapshot.restorePortAvailable,
-                restoreExplanation = if (snapshot.restorePortAvailable) {
-                    "Explicit confirmation is required before restoring the local cache to the keyboard."
-                } else {
-                    RESTORE_UNAVAILABLE
-                }
-            )
+            PasswordVaultSyncDecision.PromptRestoreLocal -> {
+                val restoreReady = snapshot.restorePortAvailable &&
+                    !snapshot.restoreRequiresRefresh &&
+                    (version ?: 0UL) > 0UL
+                PasswordVaultSyncStatusUi(
+                    title = "Keyboard has no password vault · local cache version " +
+                        "${version ?: "?"}",
+                    detail = buildString {
+                        if (pending) append("$PENDING. ")
+                        append("The local cache is kept unchanged; no automatic restore is performed.")
+                    },
+                    showRestoreFromLocal = true,
+                    restoreEnabled = restoreReady,
+                    restoreExplanation = when {
+                        snapshot.restoreRequiresRefresh ->
+                            PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE
+                        (version ?: 0UL) == 0UL ->
+                            "Local revision must be greater than 0 to restore the keyboard."
+                        snapshot.restorePortAvailable ->
+                            "Explicit confirmation is required before restoring the local cache to the keyboard."
+                        else -> RESTORE_UNAVAILABLE
+                    }
+                )
+            }
         }
     }
 }

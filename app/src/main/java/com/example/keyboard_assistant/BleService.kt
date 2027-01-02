@@ -1939,10 +1939,6 @@ class BleService(private val context: Context) {
         }
     }
 
-    fun cancelPasswordRestoreOperation() {
-        cancelPendingPasswordOperation("Password restore cancelled")
-    }
-
     /**
      * Executes one complete vault restore (BEGIN..COMMIT) on E104/E105 under
      * the shared password mutex, cancel token and single-in-flight GATT
@@ -2110,7 +2106,7 @@ class BleService(private val context: Context) {
             try {
                 delegate.writeCommand(frame)
             } catch (e: PasswordAdminException) {
-                throw e.toRestoreException()
+                throw e.toPasswordRestoreException()
             }
         }
 
@@ -2118,32 +2114,7 @@ class BleService(private val context: Context) {
             return try {
                 delegate.readResult()
             } catch (e: PasswordAdminException) {
-                throw e.toRestoreException()
-            }
-        }
-
-        private fun PasswordAdminException.toRestoreException(): PasswordRestoreException {
-            return when (this) {
-                is PasswordAdminException.Unsupported -> PasswordRestoreException.Unsupported(
-                    message ?: "Firmware does not support password vault restore"
-                )
-                is PasswordAdminException.Disconnected -> PasswordRestoreException.Disconnected(
-                    message ?: "Keyboard is not connected"
-                )
-                is PasswordAdminException.MtuTooSmall -> PasswordRestoreException.MtuTooSmall(
-                    message ?: "Bluetooth MTU is too small for password restore"
-                )
-                is PasswordAdminException.Timeout -> PasswordRestoreException.Timeout(
-                    message ?: "Password restore timed out"
-                )
-                is PasswordAdminException.TransportFailure ->
-                    PasswordRestoreException.TransportFailure(
-                        message = message ?: "Bluetooth operation failed",
-                        status = status
-                    )
-                is PasswordAdminException.Cancelled -> PasswordRestoreException.Cancelled(
-                    message ?: "Password restore cancelled"
-                )
+                throw e.toPasswordRestoreException()
             }
         }
     }

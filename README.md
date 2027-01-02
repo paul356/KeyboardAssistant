@@ -279,8 +279,12 @@ warnings and legacy flag) and never plaintext passwords.
 revision supported, valid cache for the current address, `A == K`, no pending
 local changes and no conflict) and no management/export/sync operation is in
 flight (`managementState.busy`, exporting state, `vaultSyncState.busy` or
-`loading`). When disabled, the page shows **“请先同步键盘密码库后再导入 JSON”**
-near the entry; a stale click that still reaches the ViewModel reports the same
+`loading`). `managementState.requiresRefresh` (an unknown/cancelled management
+outcome) also blocks import and confirmation with the refresh-first guidance
+“Refresh the password vault before retrying” until a successful Refresh clears
+it. When disabled, the page shows **“请先同步键盘密码库后再导入 JSON”**
+near the entry (plus the refresh-first message when management refresh is
+required); a stale click that still reaches the ViewModel reports the same
 guidance and does not launch a picker.
 
 The entry opens the Android Storage Access Framework `OpenDocument` picker with
@@ -302,10 +306,14 @@ preview contains no plaintext passwords and does not display raw blobs or record
 names. The dialog shows the exact overwrite warning
 **“将使用导入的 JSON 文件内容替换当前的安全密码设置。”** with **“取消”** and
 **“确认”** actions. Cancel clears the preview and leaves cache/state untouched.
-The preview is cleared on target/address change, disconnect, busy/loading/export
-changes, and after completion or cancel; confirmation revalidates the target,
-`ImportGate`, busy/export state and the exact expected previous cache inside the
-serialized sync mutex, rejecting with the blocked reason if anything changed.
+The preview is proactively cleared on target/address change, disconnect,
+busy/loading/export changes, management busy/`requiresRefresh`, cache/gate
+changes and refresh-required state through the pure flow helpers (not merely
+revalidated at confirm). Confirmation revalidates the target, `ImportGate`,
+management busy/`requiresRefresh`, export state and the exact expected previous
+cache inside the serialized sync mutex. A blocked confirmation reports the
+specific reason (gate reason, management busy, export busy, refresh required,
+target changed or cache changed) rather than a generic cache-changed message.
 
 Confirming calls the production import path: the entire cache entry is replaced
 with the backup's raw meta/records byte-for-byte, `A = A_old + 1` (ignoring the
@@ -324,17 +332,26 @@ snapshot backup path.
 Restore is available only from an explicit conflict (`A > K`) or the
 no-keyboard-vault prompt (`A > 0` / no vault); `A == K` (including equal-pending)
 and `A < K` are rejected, and keyboard-newer sync never overwrites the keyboard.
-The restore port is considered available only when the BLE keyboard is connected
-and exposes both `0xE104`/`0xE105`; `restorePortAvailable` is kept in sync with
-connection/admin-support state. Tapping restore shows a confirmation dialog
-warning that the device vault is replaced and the next unlock uses the backup's
-local password, and displays the device name, current keyboard revision (or no
-vault) and local/backup revision with the requirement that local `A` be newer.
-**“取消”** leaves cache/keyboard untouched; no BLE write occurs before
-**“确认”**. Confirm revalidates address, cache entry, resolver decision,
-connected/admin support and busy/export/management state inside the serialized
-sync mutex, sets sync busy for the whole operation, and runs one restore client
-operation under the shared password mutex/cancel token/GATT ownership.
+The no-vault prompt also requires local revision `A > 0`: revision `0` is never
+offered, is rejected by the resolver and is rejected by the restore client before
+any BLE write (firmware requires requested `A > current`). The restore port is
+considered available only when the BLE keyboard is connected and exposes both
+`0xE104`/`0xE105`; `restorePortAvailable` is kept in sync with
+connection/admin-support state. `managementState.requiresRefresh` blocks both
+import and restore (and disables their controls) until a successful Refresh.
+Tapping restore shows a confirmation dialog warning that the device vault is
+replaced and the next unlock uses the backup's local password, and displays the
+device name, current keyboard revision (or no vault) and local/backup revision
+with the requirement that local `A` be newer. **“取消”** leaves cache/keyboard
+untouched; no BLE write occurs before **“确认”**. Confirm revalidates address,
+cache entry, resolver decision, connected/admin support, busy/export/management
+state, `managementState.requiresRefresh` and restore refresh gating inside the
+serialized sync mutex, sets sync busy for the whole operation, and runs one
+restore client operation under the shared password mutex/cancel token/GATT
+ownership. Pending restore confirmations are proactively invalidated by the
+same pure guard helpers on target change, disconnect, busy/loading/export,
+management busy/`requiresRefresh`, cache/decision changes, restore-port flips
+or refresh-required transitions.
 
 The App uses the existing encrypted `0xE104` write command and `0xE105` 8-byte
 result characteristics (never E101/E102 for restore, no new UUIDs). All frames
@@ -364,18 +381,30 @@ unexpected `value` are protocol failures, never success.
 The client executes strictly BEGIN → META → RECORD(0..count-1) → COMMIT with one
 write + one result read per step and no automatic retries. Any transport
 exception, malformed result, non-OK status or cancellation stops immediately
-without sending COMMIT and makes a best-effort `RESTORE_ABORT`; abort failure
-never masks the original error, and coroutine cancellation attempts abort under
-`NonCancellable` before rethrowing. Temporary frame buffers are zeroed and
-frames/blobs/names/secrets are never logged. Only COMMIT OK updates the local
-cache via `markAcceptedByKeyboard(address, A)` (clears pending, keeps `A`),
-attempts a best-effort password-list refresh from the keyboard, and reports the
-restored and prior versions; if that refresh fails the commit is still reported
-with a refresh warning. On failure the keyboard keeps its old vault and local
-cache/pending remain unchanged: `REVISION_STALE` refreshes/syncs state and tells
-the user the keyboard is newer or equal; other firmware statuses and transport
-failures show clear messages and require refresh before retry when the outcome
-is unknown. Restore is never triggered automatically during sync.
+without sending COMMIT and makes a best-effort `RESTORE_ABORT` only after a
+command write has reached or may have reached the wire; pre-validation and
+pre-wire `Unsupported`/`Disconnected`/`MtuTooSmall` failures do not send ABORT.
+The ABORT frame is followed by reading and parsing/ignoring its 8-byte result
+under `NonCancellable`; abort write/read/parse failures never mask the original
+error, and coroutine cancellation attempts ABORT before rethrowing. Temporary
+frame and result buffers are zeroed and frames/blobs/names/secrets are never
+logged. Only COMMIT OK updates the local cache via
+`markAcceptedByKeyboard(address, A)` (clears pending, keeps `A`), attempts a
+best-effort password-list refresh from the keyboard, and reports the restored
+and prior versions; if that refresh fails the commit is still reported with a
+refresh warning. Known device-status failures leave the keyboard vault,
+local cache and pending state unchanged (the keyboard rejected before commit)
+and show the specific status guidance. Unknown outcomes (timeout, transport or
+malformed-result read/write failure, unexpected result value, or cancellation
+after starting) show a distinct outcome-unknown notice saying the keyboard may
+have committed or kept its old vault and that local cache/pending are unchanged.
+Those outcomes also set a persistent `restoreRequiresRefresh` gate: the restore
+button and confirmation validation stay blocked, retries do not send BEGIN, and
+“Refresh the password vault before retrying” is shown until a successful
+Refresh/vault reload clears it (address change resets it; successful fresh sync
+reloads and clears it). `REVISION_STALE` triggers a refresh/sync and tells the
+user the keyboard is newer or equal; other known statuses show clear messages.
+Restore is never triggered automatically during sync.
 
 ### Current limitations
 
@@ -401,7 +430,11 @@ is unknown. Restore is never triggered automatically during sync.
      and revisions, confirm, and verify the keyboard unlocks with the backup's
      local password and pending clears at the same local revision.
   7. Exercise disconnect/timeout during restore and confirm the old keyboard
-     vault is intact, local pending remains, and refresh is required before retry.
+     vault is intact, local pending remains, restore stays blocked, and a
+     successful Refresh is required before retry.
+  8. Trigger an unknown management outcome and confirm both import and restore
+     show refresh-first gating until Refresh succeeds; then test A==0 no-vault
+     cache is not offered for restore.
 
 ### Firmware requirement
 

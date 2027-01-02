@@ -158,6 +158,55 @@ sealed interface PasswordImportOutcome {
     }
 }
 
+sealed interface ImportConfirmBlockReason {
+    val message: String
+    fun toOutcome(): PasswordImportOutcome
+
+    data class Gate(val reason: ImportGateReason) : ImportConfirmBlockReason {
+        override val message: String get() = PasswordImportFlow.gateBlockedMessage(reason)
+        override fun toOutcome(): PasswordImportOutcome = PasswordImportOutcome.Blocked(reason)
+    }
+
+    data object Missing : ImportConfirmBlockReason {
+        override val message: String get() = "No import preview to confirm"
+        override fun toOutcome(): PasswordImportOutcome =
+            PasswordImportOutcome.Rejected(message)
+    }
+
+    data object ManagementBusy : ImportConfirmBlockReason {
+        override val message: String get() = "Password management operation in progress"
+        override fun toOutcome(): PasswordImportOutcome =
+            PasswordImportOutcome.Rejected(message)
+    }
+
+    data object ExportBusy : ImportConfirmBlockReason {
+        override val message: String
+            get() = PasswordVaultExportGate.unavailableMessage(ExportGateReason.EXPORTING)
+        override fun toOutcome(): PasswordImportOutcome =
+            PasswordImportOutcome.Rejected(message)
+    }
+
+    data object RequiresRefresh : ImportConfirmBlockReason {
+        override val message: String get() = PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE
+        override fun toOutcome(): PasswordImportOutcome =
+            PasswordImportOutcome.Failed(message)
+    }
+
+    data object TargetChanged : ImportConfirmBlockReason {
+        override val message: String
+            get() = "Keyboard target changed; review the import preview again"
+        override fun toOutcome(): PasswordImportOutcome =
+            PasswordImportOutcome.Rejected(message)
+    }
+
+    data object CacheChanged : ImportConfirmBlockReason {
+        override val message: String
+            get() = "Local cache changed; review the import preview again"
+        override fun toOutcome(): PasswordImportOutcome =
+            PasswordImportOutcome.Rejected(message)
+    }
+}
+
 object PasswordImportFlow {
     fun requiresSyncMessage(): String = IMPORT_REQUIRES_SYNC_MESSAGE
 
@@ -200,8 +249,10 @@ object PasswordImportFlow {
         snapshot: PasswordVaultSyncSnapshot,
         parsed: ParsedPasswordBackup,
         managementBusy: Boolean,
-        exporting: Boolean
+        exporting: Boolean,
+        managementRequiresRefresh: Boolean = false
     ): PendingBackupImport? {
+        if (managementRequiresRefresh) return null
         if (managementBusy || exporting || snapshot.exporting) return null
         if (snapshot.loading || snapshot.busy) return null
         if (!snapshot.importGate.allowed) return null
@@ -220,16 +271,48 @@ object PasswordImportFlow {
         snapshot: PasswordVaultSyncSnapshot,
         currentAddress: String?,
         managementBusy: Boolean,
-        exporting: Boolean
+        exporting: Boolean,
+        managementRequiresRefresh: Boolean = false
     ): Boolean {
-        if (pending == null) return false
-        if (managementBusy || exporting || snapshot.exporting) return false
-        if (snapshot.loading || snapshot.busy) return false
-        if (!snapshot.importGate.allowed) return false
-        val address = VaultCacheAddress.normalize(currentAddress) ?: return false
-        if (address != pending.address) return false
-        if (snapshot.address != pending.address) return false
-        return snapshot.cache.toExpectedPreviousCache() == pending.expectedPrevious
+        return onStateChanged(
+            pending = pending,
+            snapshot = snapshot,
+            currentAddress = currentAddress,
+            managementBusy = managementBusy,
+            managementRequiresRefresh = managementRequiresRefresh,
+            exporting = exporting
+        ) != null
+    }
+
+    /** Specific reason the pending preview can no longer be confirmed. */
+    fun confirmBlockReason(
+        pending: PendingBackupImport?,
+        snapshot: PasswordVaultSyncSnapshot,
+        currentAddress: String?,
+        managementBusy: Boolean,
+        exporting: Boolean,
+        managementRequiresRefresh: Boolean = false
+    ): ImportConfirmBlockReason? {
+        if (pending == null) return ImportConfirmBlockReason.Missing
+        if (managementRequiresRefresh) return ImportConfirmBlockReason.RequiresRefresh
+        if (managementBusy) return ImportConfirmBlockReason.ManagementBusy
+        if (exporting || snapshot.exporting) return ImportConfirmBlockReason.ExportBusy
+        if (snapshot.loading || snapshot.busy) {
+            return ImportConfirmBlockReason.Gate(ImportGateReason.BUSY)
+        }
+        val address = VaultCacheAddress.normalize(currentAddress)
+        if (address == null ||
+            address != pending.address ||
+            snapshot.address != pending.address
+        ) {
+            return ImportConfirmBlockReason.TargetChanged
+        }
+        if (snapshot.cache.toExpectedPreviousCache() != pending.expectedPrevious) {
+            return ImportConfirmBlockReason.CacheChanged
+        }
+        val gate = snapshot.importGate
+        if (!gate.allowed) return ImportConfirmBlockReason.Gate(gate.reason)
+        return null
     }
 
     fun onTargetChanged(
@@ -251,7 +334,51 @@ object PasswordImportFlow {
         snapshot: PasswordVaultSyncSnapshot
     ): PendingBackupImport? {
         if (pending == null) return null
+        if (snapshot.address != pending.address) return null
         if (snapshot.cache.toExpectedPreviousCache() != pending.expectedPrevious) return null
         return pending
+    }
+
+    fun onGateChanged(
+        pending: PendingBackupImport?,
+        snapshot: PasswordVaultSyncSnapshot
+    ): PendingBackupImport? {
+        if (pending == null) return null
+        if (snapshot.address != pending.address) return null
+        if (!snapshot.importGate.allowed) return null
+        return pending
+    }
+
+    fun onRefreshRequiredChanged(
+        pending: PendingBackupImport?,
+        requiresRefresh: Boolean
+    ): PendingBackupImport? = if (requiresRefresh) null else pending
+
+    /**
+     * Proactive preview invalidation for every production state change:
+     * target/address, disconnect, busy/loading/export/management/refresh,
+     * cache mutation and gate changes.
+     */
+    fun onStateChanged(
+        pending: PendingBackupImport?,
+        snapshot: PasswordVaultSyncSnapshot,
+        currentAddress: String?,
+        managementBusy: Boolean,
+        managementRequiresRefresh: Boolean,
+        exporting: Boolean
+    ): PendingBackupImport? {
+        var result = onTargetChanged(pending, currentAddress)
+        if (result != null && snapshot.keyboard is KeyboardSyncState.Disconnected) {
+            result = onDisconnected(result)
+        }
+        result = onBusyChanged(
+            result,
+            snapshot.loading || snapshot.busy || snapshot.exporting ||
+                managementBusy || exporting
+        )
+        result = onRefreshRequiredChanged(result, managementRequiresRefresh)
+        result = onCacheChanged(result, snapshot)
+        result = onGateChanged(result, snapshot)
+        return result
     }
 }

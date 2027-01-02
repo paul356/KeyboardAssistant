@@ -273,6 +273,30 @@ sealed class PasswordRestoreException(message: String) : Exception(message) {
     ) : PasswordRestoreException(message)
 }
 
+internal fun PasswordAdminException.toPasswordRestoreException(): PasswordRestoreException {
+    return when (this) {
+        is PasswordAdminException.Unsupported -> PasswordRestoreException.Unsupported(
+            message ?: "Firmware does not support password vault restore"
+        )
+        is PasswordAdminException.Disconnected -> PasswordRestoreException.Disconnected(
+            message ?: "Keyboard is not connected"
+        )
+        is PasswordAdminException.MtuTooSmall -> PasswordRestoreException.MtuTooSmall(
+            message ?: "Bluetooth MTU is too small for password restore"
+        )
+        is PasswordAdminException.Timeout -> PasswordRestoreException.Timeout(
+            message ?: "Password restore timed out"
+        )
+        is PasswordAdminException.TransportFailure -> PasswordRestoreException.TransportFailure(
+            message = message ?: "Bluetooth operation failed",
+            status = status
+        )
+        is PasswordAdminException.Cancelled -> PasswordRestoreException.Cancelled(
+            message ?: "Password restore cancelled"
+        )
+    }
+}
+
 interface PasswordRestoreTransport {
     suspend fun writeCommand(frame: ByteArray)
     suspend fun readResult(): ByteArray
@@ -340,6 +364,9 @@ class PasswordRestoreClient(
         if (request.records.size > PasswordRestoreLimits.MAX_RECORDS) {
             return "Backup contains more than ${PasswordRestoreLimits.MAX_RECORDS} records"
         }
+        if (request.revision == 0UL) {
+            return "Local revision must be greater than 0 to restore the keyboard"
+        }
         if (request.revision == ULong.MAX_VALUE) {
             return "Local revision cannot be UINT64_MAX"
         }
@@ -380,16 +407,33 @@ class PasswordRestoreClient(
     }
 
     private suspend fun executeLocked(request: PasswordRestoreRequest): PasswordRestoreOutcome {
-        var started = false
+        // True once any BEGIN/META/RECORD/COMMIT write has reached the transport
+        // or a write attempt could have reached the wire; pre-wire validation,
+        // encoding and Unsupported/Disconnected/MtuTooSmall failures never set it.
+        var abortEligible = false
 
         suspend fun bestEffortAbort() {
-            if (!started) return
+            if (!abortEligible) return
             withContext(NonCancellable) {
                 var abortFrame: ByteArray? = null
+                var abortResult: ByteArray? = null
                 try {
                     abortFrame = PasswordRestoreEncoder.encodeAbort()
                     try {
                         transport.writeCommand(abortFrame)
+                    } catch (_: Throwable) {
+                        // Best effort only; never mask the original failure.
+                        return@withContext
+                    }
+                    try {
+                        // The firmware answers every command, including ABORT,
+                        // with one 8-byte E105 result. Read and parse/ignore it
+                        // so the characteristic stays in sync for later commands.
+                        abortResult = transport.readResult()
+                        PasswordRestoreResultParser.parse(
+                            abortResult,
+                            PasswordRestoreOpcodes.ABORT
+                        )
                     } catch (_: Throwable) {
                         // Best effort only; never mask the original failure.
                     }
@@ -397,6 +441,7 @@ class PasswordRestoreClient(
                     // Best effort only.
                 } finally {
                     abortFrame?.fill(0)
+                    abortResult?.fill(0)
                 }
             }
         }
@@ -421,10 +466,11 @@ class PasswordRestoreClient(
                         )
                     )
                 }
-                started = true
                 try {
                     transport.writeCommand(frame)
+                    abortEligible = true
                 } catch (e: CancellationException) {
+                    abortEligible = true
                     throw e
                 } catch (e: PasswordRestoreException.Unsupported) {
                     return StepOutcome.Failed(
@@ -453,6 +499,7 @@ class PasswordRestoreClient(
                         )
                     )
                 } catch (e: PasswordRestoreException.Cancelled) {
+                    abortEligible = true
                     return StepOutcome.Failed(
                         PasswordRestoreOutcome.Cancelled(
                             e.message ?: "Password restore cancelled",
@@ -460,35 +507,38 @@ class PasswordRestoreClient(
                         )
                     )
                 } catch (e: PasswordRestoreException.Timeout) {
+                    abortEligible = true
                     return StepOutcome.Failed(
                         PasswordRestoreOutcome.Failed(
                             stage = stage,
                             status = null,
                             message = "Restore outcome unknown: ${e.message ?: "timeout"}. " +
-                                "Refresh the vault before retrying.",
+                                PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                             requiresRefresh = true,
                             transportError = true
                         )
                     )
                 } catch (e: PasswordRestoreException.TransportFailure) {
+                    abortEligible = true
                     return StepOutcome.Failed(
                         PasswordRestoreOutcome.Failed(
                             stage = stage,
                             status = null,
                             message = "Restore outcome unknown: " +
                                 "${e.message ?: "Bluetooth write failed"}. " +
-                                "Refresh the vault before retrying.",
+                                PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                             requiresRefresh = true,
                             transportError = true
                         )
                     )
                 } catch (e: Exception) {
+                    abortEligible = true
                     return StepOutcome.Failed(
                         PasswordRestoreOutcome.Failed(
                             stage = stage,
                             status = null,
                             message = "Restore outcome unknown: ${e.javaClass.simpleName}. " +
-                                "Refresh the vault before retrying.",
+                                PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                             requiresRefresh = true,
                             transportError = true
                         )
@@ -512,7 +562,8 @@ class PasswordRestoreClient(
                             stage = stage,
                             status = null,
                             message = "Result read failed: ${e.message ?: "Bluetooth error"}. " +
-                                "Restore outcome unknown; refresh the vault before retrying.",
+                                "Restore outcome unknown; " +
+                                PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                             requiresRefresh = true,
                             transportError = true
                         )
@@ -523,20 +574,24 @@ class PasswordRestoreClient(
                             stage = stage,
                             status = null,
                             message = "Result read failed: ${e.javaClass.simpleName}. " +
-                                "Restore outcome unknown; refresh the vault before retrying.",
+                                "Restore outcome unknown; " +
+                                PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                             requiresRefresh = true,
                             transportError = true
                         )
                     )
                 }
 
-                return when (val parsed = PasswordRestoreResultParser.parse(resultBytes, opcode)) {
+                val parsed = PasswordRestoreResultParser.parse(resultBytes, opcode)
+                resultBytes.fill(0)
+                return when (parsed) {
                     is PasswordRestoreParseResult.Invalid -> StepOutcome.Failed(
                         PasswordRestoreOutcome.Failed(
                             stage = stage,
                             status = null,
                             message = "Invalid restore result: ${parsed.message}. " +
-                                "Restore outcome unknown; refresh the vault before retrying.",
+                                "Restore outcome unknown; " +
+                                PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                             requiresRefresh = true,
                             transportError = true
                         )
@@ -673,12 +728,30 @@ sealed interface PasswordRestoreNotice {
 }
 
 object PasswordRestoreFlow {
+    fun requiresRefresh(
+        snapshot: PasswordVaultSyncSnapshot,
+        managementRequiresRefresh: Boolean
+    ): Boolean = snapshot.restoreRequiresRefresh || managementRequiresRefresh
+
+    fun refreshRequiredMessage(): String = PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE
+
+    fun outcomeRequiresRefresh(outcome: PasswordRestoreOutcome): Boolean {
+        return outcome is PasswordRestoreOutcome.Cancelled ||
+            (outcome is PasswordRestoreOutcome.Failed && outcome.requiresRefresh)
+    }
+
+    fun acceptedRevision(outcome: PasswordRestoreOutcome): ULong? {
+        return (outcome as? PasswordRestoreOutcome.Committed)?.revision
+    }
+
     fun buildConfirmation(
         snapshot: PasswordVaultSyncSnapshot,
         currentAddress: String?,
-        deviceName: String
+        deviceName: String,
+        managementRequiresRefresh: Boolean = false
     ): RestoreKeyboardConfirmation? {
-        if (!snapshot.restorePortAvailable) return null
+        if (!snapshot.restorePortAvailable || snapshot.restoreRequiresRefresh) return null
+        if (managementRequiresRefresh) return null
         if (snapshot.loading || snapshot.busy || snapshot.exporting) return null
         val address = VaultCacheAddress.normalize(currentAddress) ?: return null
         if (snapshot.address != address) return null
@@ -702,26 +775,18 @@ object PasswordRestoreFlow {
         snapshot: PasswordVaultSyncSnapshot,
         currentAddress: String?,
         managementBusy: Boolean,
-        exporting: Boolean
+        exporting: Boolean,
+        managementRequiresRefresh: Boolean = false
     ): Boolean {
         if (confirmation == null) return false
-        if (!snapshot.restorePortAvailable) return false
-        if (snapshot.loading || snapshot.busy || snapshot.exporting ||
-            managementBusy || exporting
-        ) {
-            return false
-        }
-        val address = VaultCacheAddress.normalize(currentAddress) ?: return false
-        if (address != confirmation.address || snapshot.address != address) return false
-        if (snapshot.cache != VaultCacheReadResult.Loaded(confirmation.entry)) return false
-        val resolution = PasswordVaultSyncResolver.restoreKeyboardFromLocal(
-            input = snapshot.engineInput,
-            explicitConfirmation = true
-        )
-        return resolution == VaultSyncResolution.RestoreKeyboardFromLocal(
-            entry = confirmation.entry,
-            keyboardRevision = confirmation.keyboardRevision
-        )
+        return onStateChanged(
+            confirmation = confirmation,
+            snapshot = snapshot,
+            currentAddress = currentAddress,
+            managementBusy = managementBusy,
+            managementRequiresRefresh = managementRequiresRefresh,
+            exporting = exporting
+        ) == confirmation
     }
 
     fun onTargetChanged(
@@ -743,6 +808,49 @@ object PasswordRestoreFlow {
         confirmation: RestoreKeyboardConfirmation?,
         busy: Boolean
     ): RestoreKeyboardConfirmation? = if (busy) null else confirmation
+
+    /**
+     * Proactive confirmation invalidation for every production state change:
+     * target/address, disconnect, busy/loading/export/management/refresh
+     * gating, restore-port availability, cache content or decision changes.
+     */
+    fun onStateChanged(
+        confirmation: RestoreKeyboardConfirmation?,
+        snapshot: PasswordVaultSyncSnapshot,
+        currentAddress: String?,
+        managementBusy: Boolean,
+        managementRequiresRefresh: Boolean,
+        exporting: Boolean
+    ): RestoreKeyboardConfirmation? {
+        if (confirmation == null) return null
+        var result = onTargetChanged(confirmation, currentAddress)
+        if (result != null && snapshot.keyboard is KeyboardSyncState.Disconnected) {
+            result = onDisconnected(result)
+        }
+        result = onBusyChanged(
+            confirmation = result,
+            busy = snapshot.loading || snapshot.busy || snapshot.exporting ||
+                managementBusy || managementRequiresRefresh || exporting
+        )
+        if (result == null) return null
+        if (!snapshot.restorePortAvailable || snapshot.restoreRequiresRefresh) return null
+        val address = VaultCacheAddress.normalize(currentAddress) ?: return null
+        if (snapshot.address != address || result.address != address) return null
+        if (snapshot.cache != VaultCacheReadResult.Loaded(result.entry)) return null
+        val resolution = PasswordVaultSyncResolver.restoreKeyboardFromLocal(
+            input = snapshot.engineInput,
+            explicitConfirmation = true
+        )
+        return if (resolution == VaultSyncResolution.RestoreKeyboardFromLocal(
+                entry = result.entry,
+                keyboardRevision = result.keyboardRevision
+            )
+        ) {
+            result
+        } else {
+            null
+        }
+    }
 
     fun noticeForOutcome(
         outcome: PasswordRestoreOutcome,
@@ -771,12 +879,32 @@ object PasswordRestoreFlow {
                 detail = "The local cache and pending state were kept unchanged."
             )
             is PasswordRestoreOutcome.Cancelled -> PasswordRestoreNotice.Rejected(
-                message = outcome.message,
-                detail = "The local cache and pending state were kept unchanged. " +
-                    "Refresh the vault before retrying if the outcome is unclear.",
+                message = "Restore outcome unknown: ${outcome.message}",
+                detail = "The restore was cancelled after starting; the keyboard may have " +
+                    "committed the restore or kept its old vault. The local cache and pending " +
+                    "state are unchanged. " +
+                    PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
                 requestRefresh = true
             )
             is PasswordRestoreOutcome.Failed -> {
+                if (outcome.requiresRefresh) {
+                    val unknownMessage = if (outcome.message.contains(
+                            "unknown",
+                            ignoreCase = true
+                        )
+                    ) {
+                        outcome.message
+                    } else {
+                        "Restore outcome unknown: ${outcome.message}"
+                    }
+                    return PasswordRestoreNotice.Rejected(
+                        message = unknownMessage,
+                        detail = "The keyboard may have committed the restore or kept its old " +
+                            "vault; the local cache and pending state are unchanged. " +
+                            PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + ".",
+                        requestRefresh = true
+                    )
+                }
                 val prefix = when (outcome.status) {
                     PasswordRestoreStatus.REVISION_STALE ->
                         "Restore rejected: the keyboard is newer than or equal to local " +
@@ -803,18 +931,17 @@ object PasswordRestoreFlow {
                 }
                 val detailParts = mutableListOf<String>()
                 detailParts.add("The keyboard kept its old vault; local cache and pending state are unchanged.")
-                if (outcome.requiresRefresh) {
-                    detailParts.add("Refresh the vault before retrying.")
-                } else if (outcome.status != null &&
+                if (outcome.status != null &&
                     outcome.status != PasswordRestoreStatus.REVISION_STALE
                 ) {
-                    detailParts.add("Refresh the vault before retrying.")
+                    detailParts.add(
+                        PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE + "."
+                    )
                 }
                 PasswordRestoreNotice.Rejected(
                     message = prefix,
                     detail = detailParts.joinToString(" "),
-                    requestRefresh = outcome.requiresRefresh ||
-                        outcome.status == PasswordRestoreStatus.REVISION_STALE ||
+                    requestRefresh = outcome.status == PasswordRestoreStatus.REVISION_STALE ||
                         outcome.status == PasswordRestoreStatus.INTERNAL ||
                         outcome.status == PasswordRestoreStatus.BUSY
                 )

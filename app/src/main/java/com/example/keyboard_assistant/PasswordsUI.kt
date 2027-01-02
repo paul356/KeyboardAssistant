@@ -135,6 +135,7 @@ fun PasswordsScreen(
     val canExport = exportGate.allowed
     val canImportBackup = vaultSyncState.importGate.allowed &&
         !managementState.busy &&
+        !managementState.requiresRefresh &&
         !isExporting &&
         !vaultSyncState.exporting &&
         !vaultSyncState.busy &&
@@ -189,6 +190,7 @@ fun PasswordsScreen(
 
         VaultSyncStatusArea(
             snapshot = vaultSyncState,
+            managementRequiresRefresh = managementState.requiresRefresh,
             onUseKeyboardVersion = onUseKeyboardVersion,
             onConfirmLegacyMigration = onConfirmLegacyMigration,
             onCancelLegacyMigration = onCancelLegacyMigration,
@@ -283,6 +285,13 @@ fun PasswordsScreen(
             Text("Import backup (从 JSON 导入)")
         }
         if (!canImportBackup) {
+            if (managementState.requiresRefresh) {
+                Text(
+                    text = PasswordAdminMessages.REFRESH_REQUIRED_MESSAGE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             Text(
                 text = IMPORT_REQUIRES_SYNC_MESSAGE,
                 style = MaterialTheme.typography.bodySmall,
@@ -559,6 +568,7 @@ private fun RestoreKeyboardConfirmationDialog(
 @Composable
 private fun VaultSyncStatusArea(
     snapshot: PasswordVaultSyncSnapshot,
+    managementRequiresRefresh: Boolean,
     onUseKeyboardVersion: () -> Unit,
     onConfirmLegacyMigration: () -> Unit,
     onCancelLegacyMigration: () -> Unit,
@@ -602,18 +612,30 @@ private fun VaultSyncStatusArea(
                 }
             }
             if (ui.showRestoreFromLocal) {
+                val restoreEnabled = ui.restoreEnabled &&
+                    actionsEnabled &&
+                    !managementRequiresRefresh
                 OutlinedButton(
                     onClick = onRestoreKeyboardFromLocal,
-                    enabled = ui.restoreEnabled && actionsEnabled,
+                    enabled = restoreEnabled,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Restore keyboard from local cache")
                 }
-                ui.restoreExplanation?.let { explanation ->
+                val explanation = if (managementRequiresRefresh) {
+                    PasswordRestoreMessages.REFRESH_REQUIRED_MESSAGE
+                } else {
+                    ui.restoreExplanation
+                }
+                explanation?.let {
                     Text(
-                        text = explanation,
+                        text = it,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (managementRequiresRefresh) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }

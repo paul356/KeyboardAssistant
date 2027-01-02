@@ -262,6 +262,8 @@ class PasswordRestoreProtocolTest {
                 it[1].toInt() == PasswordRestoreOpcodes.ABORT
             }
             assertEquals(1, aborts)
+            // ABORT also reads its 8-byte result before returning.
+            assertEquals(transport.writeCalls, transport.readCalls)
         }
     }
 
@@ -283,6 +285,7 @@ class PasswordRestoreProtocolTest {
         assertTrue(writeFail.requiresRefresh)
         assertTrue(writeFail.message.contains("unknown", ignoreCase = true))
         assertTrue(writeFailTransport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT)
+        assertEquals(2, writeFailTransport.readCalls)
         assertFalse(writeFailTransport.frames.any {
             it[1].toInt() == PasswordRestoreOpcodes.COMMIT
         })
@@ -302,6 +305,7 @@ class PasswordRestoreProtocolTest {
         assertEquals(PasswordRestoreStage.RECORD, readFail.stage)
         assertTrue(readFail.requiresRefresh)
         assertTrue(readFailTransport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT)
+        assertEquals(readFailTransport.writeCalls, readFailTransport.readCalls)
         assertFalse(readFailTransport.frames.any {
             it[1].toInt() == PasswordRestoreOpcodes.COMMIT
         })
@@ -322,6 +326,7 @@ class PasswordRestoreProtocolTest {
         assertTrue(malformed.requiresRefresh)
         assertTrue(malformed.message.contains("Invalid restore result"))
         assertTrue(malformedTransport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT)
+        assertEquals(malformedTransport.writeCalls, malformedTransport.readCalls)
 
         // ABORT failure must not mask the original write failure.
         val abortFailsTransport = FakePasswordRestoreTransport(
@@ -391,6 +396,19 @@ class PasswordRestoreProtocolTest {
 
     @Test
     fun precheckAndMalformedBackupAreRejectedBeforeAnyTransportWrite() = runBlocking {
+        val zeroTransport = FakePasswordRestoreTransport()
+        val zeroRevision = PasswordRestoreClient(zeroTransport).restore(
+            request(revision = 0UL, keyboardRevision = null)
+        )
+        assertTrue(zeroRevision is PasswordRestoreOutcome.Failed)
+        assertEquals(
+            PasswordRestoreStage.VALIDATION,
+            (zeroRevision as PasswordRestoreOutcome.Failed).stage
+        )
+        assertTrue(zeroRevision.message.contains("greater than 0"))
+        assertEquals(0, zeroTransport.writeCalls)
+        assertEquals(0, zeroTransport.readCalls)
+
         val staleTransport = FakePasswordRestoreTransport()
         val notNewer = PasswordRestoreClient(staleTransport).restore(
             request(revision = 10UL, keyboardRevision = 10UL)
@@ -461,5 +479,203 @@ class PasswordRestoreProtocolTest {
         assertEquals(1, transport.observedMaxConcurrent)
         assertEquals(6, transport.writeCalls)
         assertEquals(6, transport.readCalls)
+    }
+
+    @Test
+    fun clientPreWireExceptionsDoNotAbortButPostWireFailuresDo() = runBlocking {
+        val unsupportedTransport = FakePasswordRestoreTransport(
+            writeFailureFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.BEGIN) {
+                    PasswordRestoreException.Unsupported()
+                } else {
+                    null
+                }
+            }
+        )
+        val unsupported = PasswordRestoreClient(unsupportedTransport).restore(request())
+        assertTrue(unsupported is PasswordRestoreOutcome.Unsupported)
+        assertNoAbortOrRead(unsupportedTransport)
+
+        for (failure in listOf(
+            PasswordRestoreException.Disconnected(),
+            PasswordRestoreException.MtuTooSmall("mtu too small")
+        )) {
+            val transport = FakePasswordRestoreTransport(
+                writeFailureFor = { opcode ->
+                    if (opcode == PasswordRestoreOpcodes.BEGIN) failure else null
+                }
+            )
+            val outcome = PasswordRestoreClient(transport).restore(request())
+            assertTrue("failure=$failure outcome=$outcome", outcome is PasswordRestoreOutcome.Failed)
+            outcome as PasswordRestoreOutcome.Failed
+            assertEquals(PasswordRestoreStage.BEGIN, outcome.stage)
+            assertFalse(outcome.requiresRefresh)
+            assertTrue(outcome.transportError)
+            assertNoAbortOrRead(transport)
+        }
+
+        val abortCases: List<Pair<Exception, Boolean>> = listOf(
+            PasswordRestoreException.Cancelled() to true,
+            PasswordRestoreException.Timeout() to true,
+            PasswordRestoreException.TransportFailure("io failure") to true,
+            java.io.IOException("socket broke") to true
+        )
+        for ((failure, expectRefresh) in abortCases) {
+            val transport = FakePasswordRestoreTransport(
+                writeFailureFor = { opcode ->
+                    if (opcode == PasswordRestoreOpcodes.BEGIN) failure else null
+                }
+            )
+            val outcome = PasswordRestoreClient(transport).restore(request())
+            if (failure is PasswordRestoreException.Cancelled) {
+                assertTrue(outcome is PasswordRestoreOutcome.Cancelled)
+            } else {
+                assertTrue("failure=$failure outcome=$outcome", outcome is PasswordRestoreOutcome.Failed)
+                outcome as PasswordRestoreOutcome.Failed
+                assertEquals(expectRefresh, outcome.requiresRefresh)
+                assertTrue(outcome.message.contains("unknown", ignoreCase = true))
+            }
+            assertTrue(
+                "failure=$failure frames=${transport.frames.map { it[1].toInt() }}",
+                transport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT
+            )
+            assertEquals(2, transport.writeCalls)
+            // BEGIN write failed before any result read; ABORT write+result read.
+            assertEquals(1, transport.readCalls)
+            assertFalse(transport.frames.any {
+                it[1].toInt() == PasswordRestoreOpcodes.COMMIT
+            })
+        }
+    }
+
+    private fun assertNoAbortOrRead(transport: FakePasswordRestoreTransport) {
+        assertEquals(1, transport.writeCalls)
+        assertEquals(0, transport.readCalls)
+        assertEquals(1, transport.frames.size)
+        assertTrue(transport.frames.none {
+            it[1].toInt() == PasswordRestoreOpcodes.ABORT
+        })
+    }
+
+    @Test
+    fun clientAbortReadsAndToleratesBadAbortResultThenNextCommandWorks() = runBlocking {
+        // Malformed ABORT result must not mask the original status failure, and
+        // the result read keeps the E105 stream drained for a subsequent command.
+        var failMetaOnce = true
+        val transport = FakePasswordRestoreTransport(
+            statusFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.META && failMetaOnce) {
+                    failMetaOnce = false
+                    PasswordRestoreStatus.INVALID_ARG
+                } else {
+                    PasswordRestoreStatus.OK
+                }
+            },
+            resultOverrideFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.ABORT) {
+                    byteArrayOf(1, 9, 0, 0, 0)
+                } else {
+                    null
+                }
+            }
+        )
+        val client = PasswordRestoreClient(transport)
+        val first = client.restore(request())
+        assertTrue(first is PasswordRestoreOutcome.Failed)
+        assertEquals(PasswordRestoreStatus.INVALID_ARG, (first as PasswordRestoreOutcome.Failed).status)
+        assertTrue(transport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT)
+        assertEquals(transport.writeCalls, transport.readCalls)
+
+        val second = client.restore(request())
+        assertTrue(second is PasswordRestoreOutcome.Committed)
+        assertEquals(PasswordRestoreOpcodes.COMMIT, transport.frames.last()[1].toInt())
+        assertEquals(transport.writeCalls, transport.readCalls)
+        assertEquals(1, transport.observedMaxConcurrent)
+
+        val abortReadFailsTransport = FakePasswordRestoreTransport(
+            writeFailureFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.META) {
+                    PasswordRestoreException.TransportFailure("original write failure")
+                } else {
+                    null
+                }
+            },
+            readFailureFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.ABORT) {
+                    PasswordRestoreException.Timeout("abort read timeout")
+                } else {
+                    null
+                }
+            }
+        )
+        val abortReadFails = PasswordRestoreClient(abortReadFailsTransport).restore(request())
+        assertTrue(abortReadFails is PasswordRestoreOutcome.Failed)
+        abortReadFails as PasswordRestoreOutcome.Failed
+        assertEquals(PasswordRestoreStage.META, abortReadFails.stage)
+        assertTrue(abortReadFails.message.contains("original write failure"))
+        assertFalse(abortReadFails.message.contains("abort read timeout"))
+        assertTrue(abortReadFailsTransport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT)
+        assertEquals(3, abortReadFailsTransport.writeCalls)
+        assertEquals(2, abortReadFailsTransport.readCalls)
+    }
+
+    @Test
+    fun clientCommitValueMismatchIsUnknownFailureAndAborts() = runBlocking {
+        val records = listOf(buildValidRecord("Alpha"), buildValidRecord("Mail"))
+        val transport = FakePasswordRestoreTransport(
+            resultOverrideFor = { opcode ->
+                if (opcode == PasswordRestoreOpcodes.COMMIT) {
+                    restoreResultBytes(PasswordRestoreOpcodes.COMMIT, PasswordRestoreStatus.OK, value = 3)
+                } else {
+                    null
+                }
+            }
+        )
+        val outcome = PasswordRestoreClient(transport).restore(
+            request(revision = 11UL, keyboardRevision = 10UL, records = records)
+        )
+        assertTrue(outcome is PasswordRestoreOutcome.Failed)
+        outcome as PasswordRestoreOutcome.Failed
+        assertEquals(PasswordRestoreStage.COMMIT, outcome.stage)
+        assertEquals(PasswordRestoreStatus.OK, outcome.status)
+        assertTrue(outcome.requiresRefresh)
+        assertTrue(outcome.message.contains("Unexpected restore result value"))
+        assertTrue(transport.frames.last()[1].toInt() == PasswordRestoreOpcodes.ABORT)
+        assertEquals(transport.writeCalls, transport.readCalls)
+        assertFalse(transport.frames.dropLast(1).any {
+            it[1].toInt() == PasswordRestoreOpcodes.ABORT
+        })
+    }
+
+    @Test
+    fun adminExceptionMappingPreservesPreWireAndTransportKinds() {
+        assertTrue(
+            PasswordAdminException.Unsupported("no admin").toPasswordRestoreException()
+                is PasswordRestoreException.Unsupported
+        )
+        assertTrue(
+            PasswordAdminException.Disconnected("gone").toPasswordRestoreException()
+                is PasswordRestoreException.Disconnected
+        )
+        assertTrue(
+            PasswordAdminException.MtuTooSmall("mtu").toPasswordRestoreException()
+                is PasswordRestoreException.MtuTooSmall
+        )
+        assertTrue(
+            PasswordAdminException.Timeout("slow").toPasswordRestoreException()
+                is PasswordRestoreException.Timeout
+        )
+        assertTrue(
+            PasswordAdminException.Cancelled("stop").toPasswordRestoreException()
+                is PasswordRestoreException.Cancelled
+        )
+        val transport = PasswordAdminException.TransportFailure(
+            "write status",
+            status = 3
+        ).toPasswordRestoreException()
+        assertTrue(transport is PasswordRestoreException.TransportFailure)
+        transport as PasswordRestoreException.TransportFailure
+        assertEquals("write status", transport.message)
+        assertEquals(3, transport.status)
     }
 }

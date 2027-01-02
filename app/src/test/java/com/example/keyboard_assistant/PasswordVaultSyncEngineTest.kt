@@ -504,6 +504,24 @@ class PasswordVaultSyncEngineTest {
         // Local cache is untouched by the prompt.
         assertEquals(cacheEntry, (prompt.cache as VaultCacheReadResult.Loaded).entry)
 
+        // Firmware rejects requested revision 0 as not newer; do not offer restore for A==0.
+        val zeroEntry = entry(revision = 0UL, pending = false)
+        val zeroPrompt = input(KeyboardSyncState.noVault(), loaded(zeroEntry))
+        assertEquals(
+            PasswordVaultSyncDecision.PromptRestoreLocal,
+            PasswordVaultSyncEngine.evaluate(zeroPrompt)
+        )
+        val zeroRestore = PasswordVaultSyncResolver.restoreKeyboardFromLocal(
+            zeroPrompt,
+            explicitConfirmation = true
+        )
+        assertTrue(zeroRestore is VaultSyncResolution.Rejected)
+        assertTrue((zeroRestore as VaultSyncResolution.Rejected).reason.contains("greater than 0"))
+        assertEquals(
+            ImportGateReason.KEYBOARD_NO_VAULT,
+            ImportGate.evaluate(gateInput(hasVault = false, keyboardRevision = 0UL)).reason
+        )
+
         // Legacy initialized keyboard with K=0 behaves as K<A when A>0.
         assertEquals(
             PasswordVaultSyncDecision.ConflictLocalNewer(0UL, 2UL),
