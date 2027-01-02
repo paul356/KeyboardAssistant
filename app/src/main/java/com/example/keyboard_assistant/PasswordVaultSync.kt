@@ -431,6 +431,103 @@ data class PasswordVaultSyncSnapshot(
         )
 }
 
+/**
+ * Pure decision for an explicit legacy-snapshot migration confirmation after
+ * re-reading the serialized current snapshot. It distinguishes an already
+ * completed migration (e.g. a queued refresh migrated first) from a genuine
+ * cache conflict, so ordering races converge without a false error.
+ */
+sealed interface LegacyMigrationConfirmationPlan {
+    data object InvalidTarget : LegacyMigrationConfirmationPlan
+    data object NothingToMigrate : LegacyMigrationConfirmationPlan
+    data object AlreadyMigrated : LegacyMigrationConfirmationPlan
+    data object RetryLegacyRetirement : LegacyMigrationConfirmationPlan
+    data object ConfirmAndAwaitSync : LegacyMigrationConfirmationPlan
+    data class MigrateNow(val revision: ULong) : LegacyMigrationConfirmationPlan
+    data class Reject(val message: String) : LegacyMigrationConfirmationPlan
+}
+
+object LegacyMigrationConfirmationPolicy {
+    /**
+     * Computes the next confirmation action from the current snapshot and the
+     * validated keyboard payload revision for [targetAddress]. The caller runs
+     * this only under the shared sync mutex/busy scope.
+     */
+    fun plan(
+        snapshot: PasswordVaultSyncSnapshot,
+        targetAddress: String?,
+        keyboardPayloadRevision: ULong?
+    ): LegacyMigrationConfirmationPlan {
+        val target = VaultCacheAddress.normalize(targetAddress)
+        val snapshotAddress = VaultCacheAddress.normalize(snapshot.address)
+        if (target == null || snapshotAddress != target) {
+            return LegacyMigrationConfirmationPlan.InvalidTarget
+        }
+        if (snapshot.legacySnapshot !is LegacySnapshotReadResult.Present) {
+            return if (snapshot.cache is VaultCacheReadResult.Loaded) {
+                LegacyMigrationConfirmationPlan.AlreadyMigrated
+            } else {
+                LegacyMigrationConfirmationPlan.NothingToMigrate
+            }
+        }
+        return when (snapshot.cache) {
+            is VaultCacheReadResult.Loaded ->
+                LegacyMigrationConfirmationPlan.RetryLegacyRetirement
+            VaultCacheReadResult.Missing -> {
+                val confirmed = snapshot.copy(legacyMigrationConfirmed = true)
+                when (confirmed.decision) {
+                    PasswordVaultSyncDecision.Disconnected,
+                    PasswordVaultSyncDecision.NotSynced ->
+                        LegacyMigrationConfirmationPlan.ConfirmAndAwaitSync
+                    PasswordVaultSyncDecision.InitializeCacheAndRetireLegacy -> {
+                        val synced = snapshot.keyboard as? KeyboardSyncState.Synced
+                        val revision = synced?.revision
+                        if (synced == null || !synced.hasVault || !synced.revisionSupported ||
+                            revision == null || keyboardPayloadRevision == null ||
+                            keyboardPayloadRevision != revision
+                        ) {
+                            LegacyMigrationConfirmationPlan.Reject(
+                                "Refresh the password vault before migrating the legacy snapshot"
+                            )
+                        } else {
+                            LegacyMigrationConfirmationPlan.MigrateNow(revision)
+                        }
+                    }
+                    PasswordVaultSyncDecision.UnsupportedFirmware ->
+                        LegacyMigrationConfirmationPlan.Reject(
+                            "Firmware update required before migrating the legacy snapshot"
+                        )
+                    PasswordVaultSyncDecision.NoVaultNoCache ->
+                        LegacyMigrationConfirmationPlan.Reject(
+                            "The keyboard has no password vault to migrate the legacy snapshot to"
+                        )
+                    else -> LegacyMigrationConfirmationPlan.Reject(
+                        "Refresh the password vault before migrating the legacy snapshot"
+                    )
+                }
+            }
+            is VaultCacheReadResult.Legacy,
+            is VaultCacheReadResult.Corrupt ->
+                LegacyMigrationConfirmationPlan.Reject(
+                    "Local cache changed; review before migrating"
+                )
+        }
+    }
+
+    /** Target confirmation flag to persist for [plan]; null means no mutation. */
+    fun confirmationFlag(plan: LegacyMigrationConfirmationPlan): Boolean? {
+        return when (plan) {
+            LegacyMigrationConfirmationPlan.InvalidTarget -> null
+            LegacyMigrationConfirmationPlan.NothingToMigrate,
+            LegacyMigrationConfirmationPlan.AlreadyMigrated -> false
+            LegacyMigrationConfirmationPlan.RetryLegacyRetirement,
+            LegacyMigrationConfirmationPlan.ConfirmAndAwaitSync -> true
+            is LegacyMigrationConfirmationPlan.MigrateNow -> true
+            is LegacyMigrationConfirmationPlan.Reject -> false
+        }
+    }
+}
+
 object PasswordVaultSyncStateReducer {
     fun onTargetChanged(
         current: PasswordVaultSyncSnapshot,

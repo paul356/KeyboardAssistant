@@ -624,6 +624,74 @@ class PasswordVaultSyncCoordinatorTest {
     }
 
     @Test
+    fun explicitUseKeyboardVersionAllowsVerifiedRevisionDowngrade() = runBlocking {
+        val root = newRoot()
+        val coordinator = coordinator(root)
+        val cacheStore = PasswordVaultCacheStore(root)
+        val localMeta = buildValidMeta()
+        val localRecords = listOf(buildValidRecord("LocalNewer"))
+        coordinator.replaceCacheFromKeyboard(
+            addressA, 12UL, "Local Device", localMeta, localRecords, fixedTime,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(
+            coordinator.markLocalChangePending(addressA, Dispatchers.Unconfined) is
+                VaultCacheOperationResult.Saved
+        )
+        val expected = ExpectedPreviousCache.Loaded(
+            address = addressA,
+            localRevision = 12UL,
+            localChangePending = true
+        )
+        val localBytes = cacheStore.entryFile(addressA).readBytes()
+
+        val keyboardMeta = buildValidMeta()
+        val keyboardRecords = listOf(buildValidRecord("KeyboardOlder"))
+
+        // Normal sync refuses to downgrade a newer local cache.
+        val rejected = coordinator.replaceCacheFromKeyboard(
+            address = addressA,
+            revision = 5UL,
+            deviceName = "Keyboard v5",
+            meta = keyboardMeta,
+            records = keyboardRecords,
+            savedAt = fixedTime,
+            expectedPrevious = expected,
+            allowRevisionDowngrade = false,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(rejected is VaultCacheOperationResult.Rejected)
+        assertArrayEquals(localBytes, cacheStore.entryFile(addressA).readBytes())
+        val unchanged = (cacheStore.read(addressA) as VaultCacheReadResult.Loaded).entry
+        assertEquals(12UL, unchanged.localRevision)
+        assertTrue(unchanged.localChangePending)
+        assertEquals(localRecords, unchanged.records)
+
+        // Explicit "Use keyboard version" may adopt the older keyboard revision
+        // only with a matching previous-cache expectation.
+        val applied = coordinator.replaceCacheFromKeyboard(
+            address = addressA,
+            revision = 5UL,
+            deviceName = "Keyboard v5",
+            meta = keyboardMeta,
+            records = keyboardRecords,
+            savedAt = fixedTime,
+            expectedPrevious = expected,
+            allowRevisionDowngrade = true,
+            dispatcher = Dispatchers.Unconfined
+        )
+        assertTrue(applied is VaultCacheOperationResult.Saved)
+        val saved = (applied as VaultCacheOperationResult.Saved).entry
+        assertEquals(addressA, saved.address)
+        assertEquals(5UL, saved.localRevision)
+        assertFalse(saved.localChangePending)
+        assertEquals("Keyboard v5", saved.deviceName)
+        assertArrayEquals(keyboardMeta.raw, saved.meta.raw)
+        assertEquals(keyboardRecords, saved.records)
+        assertEquals(VaultCacheReadResult.Loaded(saved), cacheStore.read(addressA))
+    }
+
+    @Test
     fun staleResolutionAndConcurrentActionsCannotOverwriteNewerCache() = runBlocking {
         val root = newRoot()
         val coordinator = coordinator(root)

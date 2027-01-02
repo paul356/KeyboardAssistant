@@ -2294,9 +2294,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Explicit confirmation for migrating the legacy v2 snapshot to the current
-     * target keyboard. If a successful synced keyboard read is already present,
-     * the cache is initialized at A=K (pending=false) and the legacy snapshot is
-     * retired; otherwise migration waits for the next successful sync.
+     * target keyboard. Validation and confirmation state changes happen only
+     * inside the shared sync mutex/busy scope; a queued confirmation re-reads
+     * the current snapshot and converges if a preceding refresh already
+     * migrated or retired the legacy snapshot.
      */
     fun confirmLegacyMigration() {
         val initial = _vaultSyncState.value
@@ -2307,113 +2308,157 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (initial.legacySnapshot !is LegacySnapshotReadResult.Present) return
         val retryOnly = initial.cache is VaultCacheReadResult.Loaded
         if (!retryOnly && initial.cache !is VaultCacheReadResult.Missing) return
-        val confirmedState = PasswordVaultSyncStateReducer.onLegacyMigrationConfirmed(initial)
-        _vaultSyncState.value = confirmedState
         val address = currentSyncAddress()
         if (address == null || initial.address != address) return
         val epoch = vaultSyncEpoch
         viewModelScope.launch {
             vaultSyncMutex.withLock {
                 if (epoch != vaultSyncEpoch || currentSyncAddress() != address) return@withLock
-                val current = _vaultSyncState.value
-                if (current.loading || current.busy) return@withLock
-                if (current.address != address) return@withLock
-                if (current.legacySnapshot !is LegacySnapshotReadResult.Present ||
-                    !current.legacyMigrationConfirmed
-                ) {
-                    return@withLock
-                }
-                if (retryOnly) {
-                    if (current.cache !is VaultCacheReadResult.Loaded) return@withLock
-                    setVaultSyncBusy(true)
-                    try {
-                        when (val retirement = vaultSyncCoordinator.retireLegacySnapshot()) {
-                            LegacyRetirementResult.Retired,
-                            LegacyRetirementResult.Missing -> {
-                                if (epoch == vaultSyncEpoch) {
-                                    val state = _vaultSyncState.value
-                                    if (state.address == address) {
-                                        _vaultSyncState.value = state.copy(
-                                            legacySnapshot = LegacySnapshotReadResult.Missing,
-                                            legacyMigrationConfirmed = false
-                                        )
-                                    }
-                                }
-                            }
-                            is LegacyRetirementResult.Failed ->
-                                Log.w(
-                                    TAG,
-                                    "Legacy snapshot retirement retry failed: " +
-                                        retirement.errorClassName
-                                )
-                        }
-                    } finally {
-                        clearVaultSyncBusyIfCurrent(epoch)
-                    }
-                    return@withLock
-                }
-                if (current.cache !is VaultCacheReadResult.Missing) {
-                    showUserMessage("Local cache changed; review before migrating")
-                    return@withLock
-                }
-                if (current.decision != PasswordVaultSyncDecision.InitializeCacheAndRetireLegacy) {
-                    return@withLock
-                }
-                val data = lastKeyboardVault
-                val synced = current.keyboard as? KeyboardSyncState.Synced
-                if (data == null || data.address != address ||
-                    synced == null || !synced.hasVault || !synced.revisionSupported ||
-                    synced.revision == null || synced.revision != data.revision
-                ) {
-                    showUserMessage("Refresh the password vault before migrating the legacy snapshot")
-                    return@withLock
-                }
+                val pre = _vaultSyncState.value
+                if (pre.loading || pre.busy || pre.address != address) return@withLock
                 setVaultSyncBusy(true)
                 try {
-                    val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
-                        address = address,
-                        revision = data.revision,
-                        deviceName = data.deviceName,
-                        meta = data.meta,
-                        records = data.records,
-                        savedAt = vaultSyncCoordinator.currentTimestamp(),
-                        retireLegacySnapshot = true,
-                        expectedPrevious = ExpectedPreviousCache.Missing,
-                        allowRevisionDowngrade = false
+                    val current = _vaultSyncState.value
+                    if (epoch != vaultSyncEpoch || currentSyncAddress() != address ||
+                        current.address != address
+                    ) {
+                        return@withLock
+                    }
+                    val payload = lastKeyboardVault?.takeIf { it.address == address }
+                    val plan = LegacyMigrationConfirmationPolicy.plan(
+                        snapshot = current,
+                        targetAddress = address,
+                        keyboardPayloadRevision = payload?.revision
                     )
-                    when (writeResult) {
-                        is VaultCacheOperationResult.Saved -> {
-                            if (epoch != vaultSyncEpoch) return@withLock
-                            val state = _vaultSyncState.value
-                            if (state.address == address) {
-                                var next = PasswordVaultSyncStateReducer.onCacheUpdated(
-                                    state,
-                                    VaultCacheReadResult.Loaded(writeResult.entry)
-                                )
-                                if (!writeResult.legacyRetirementPending) {
-                                    next = next.copy(
-                                        legacySnapshot = LegacySnapshotReadResult.Missing,
-                                        legacyMigrationConfirmed = false
-                                    )
-                                } else {
-                                    showUserMessage(
-                                        "Local cache created, but the legacy snapshot could not " +
-                                            "be removed. Retry on next sync or confirmation."
-                                    )
+                    setLegacyConfirmationFlag(
+                        LegacyMigrationConfirmationPolicy.confirmationFlag(plan),
+                        address,
+                        epoch
+                    )
+                    when (plan) {
+                        LegacyMigrationConfirmationPlan.InvalidTarget,
+                        LegacyMigrationConfirmationPlan.NothingToMigrate,
+                        LegacyMigrationConfirmationPlan.AlreadyMigrated,
+                        LegacyMigrationConfirmationPlan.ConfirmAndAwaitSync -> Unit
+                        LegacyMigrationConfirmationPlan.RetryLegacyRetirement -> {
+                            when (val retirement = vaultSyncCoordinator.retireLegacySnapshot()) {
+                                LegacyRetirementResult.Retired,
+                                LegacyRetirementResult.Missing -> {
+                                    if (epoch == vaultSyncEpoch) {
+                                        val state = _vaultSyncState.value
+                                        if (state.address == address) {
+                                            _vaultSyncState.value = state.copy(
+                                                legacySnapshot = LegacySnapshotReadResult.Missing,
+                                                legacyMigrationConfirmed = false
+                                            )
+                                        }
+                                    }
                                 }
-                                _vaultSyncState.value = next
+                                is LegacyRetirementResult.Failed ->
+                                    Log.w(
+                                        TAG,
+                                        "Legacy snapshot retirement retry failed: " +
+                                            retirement.errorClassName
+                                    )
                             }
                         }
-                        is VaultCacheOperationResult.Rejected ->
-                            showUserMessage("Legacy migration did not write cache: ${writeResult.reason}")
-                        is VaultCacheOperationResult.Failed ->
-                            Log.w(TAG, "Legacy snapshot migration failed: ${writeResult.errorClassName}")
-                        VaultCacheOperationResult.NoLocalCache -> Unit
+                        is LegacyMigrationConfirmationPlan.MigrateNow -> {
+                            val data = payload
+                            if (data == null || data.revision != plan.revision) {
+                                setLegacyConfirmationFlag(false, address, epoch)
+                                showUserMessage(
+                                    "Refresh the password vault before migrating the legacy snapshot"
+                                )
+                                return@withLock
+                            }
+                            val writeResult = vaultSyncCoordinator.replaceCacheFromKeyboard(
+                                address = address,
+                                revision = data.revision,
+                                deviceName = data.deviceName,
+                                meta = data.meta,
+                                records = data.records,
+                                savedAt = vaultSyncCoordinator.currentTimestamp(),
+                                retireLegacySnapshot = true,
+                                expectedPrevious = ExpectedPreviousCache.Missing,
+                                allowRevisionDowngrade = false
+                            )
+                            when (writeResult) {
+                                is VaultCacheOperationResult.Saved -> {
+                                    if (epoch != vaultSyncEpoch) return@withLock
+                                    val state = _vaultSyncState.value
+                                    if (state.address == address) {
+                                        var next = PasswordVaultSyncStateReducer.onCacheUpdated(
+                                            state,
+                                            VaultCacheReadResult.Loaded(writeResult.entry)
+                                        )
+                                        if (!writeResult.legacyRetirementPending) {
+                                            next = next.copy(
+                                                legacySnapshot = LegacySnapshotReadResult.Missing,
+                                                legacyMigrationConfirmed = false
+                                            )
+                                        } else {
+                                            next = next.copy(legacyMigrationConfirmed = true)
+                                            showUserMessage(
+                                                "Local cache created, but the legacy snapshot " +
+                                                    "could not be removed. Retry on next sync or " +
+                                                    "confirmation."
+                                            )
+                                        }
+                                        _vaultSyncState.value = next
+                                    }
+                                }
+                                is VaultCacheOperationResult.Rejected -> {
+                                    setLegacyConfirmationFlag(false, address, epoch)
+                                    showUserMessage(
+                                        "Legacy migration did not write cache: ${writeResult.reason}"
+                                    )
+                                }
+                                is VaultCacheOperationResult.Failed -> {
+                                    setLegacyConfirmationFlag(false, address, epoch)
+                                    Log.w(
+                                        TAG,
+                                        "Legacy snapshot migration failed: " +
+                                            writeResult.errorClassName
+                                    )
+                                }
+                                VaultCacheOperationResult.NoLocalCache -> {
+                                    setLegacyConfirmationFlag(false, address, epoch)
+                                }
+                            }
+                        }
+                        is LegacyMigrationConfirmationPlan.Reject -> {
+                            showUserMessage(plan.message)
+                        }
                     }
+                } catch (e: CancellationException) {
+                    setLegacyConfirmationFlag(false, address, epoch)
+                    throw e
+                } catch (e: Exception) {
+                    setLegacyConfirmationFlag(false, address, epoch)
+                    Log.w(
+                        TAG,
+                        "Legacy snapshot confirmation failed: ${e.javaClass.simpleName}"
+                    )
                 } finally {
                     clearVaultSyncBusyIfCurrent(epoch)
                 }
             }
+        }
+    }
+
+    private fun setLegacyConfirmationFlag(
+        value: Boolean?,
+        address: String,
+        epoch: Long
+    ) {
+        if (value == null || epoch != vaultSyncEpoch) return
+        val state = _vaultSyncState.value
+        if (state.address != address) return
+        if (state.legacyMigrationConfirmed == value) return
+        _vaultSyncState.value = if (value) {
+            PasswordVaultSyncStateReducer.onLegacyMigrationConfirmed(state)
+        } else {
+            PasswordVaultSyncStateReducer.onLegacyMigrationCancelled(state)
         }
     }
 

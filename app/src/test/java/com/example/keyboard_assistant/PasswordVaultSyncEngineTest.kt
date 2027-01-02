@@ -4,6 +4,7 @@ package com.example.keyboard_assistant
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -217,6 +218,111 @@ class PasswordVaultSyncEngineTest {
                     SyncLegacySnapshotState.Present(confirmed = false)
                 )
             )
+        )
+    }
+
+    @Test
+    fun legacyConfirmationPolicyConvergesAfterSerializedRefreshAndRejectsInvalidTarget() {
+        val preview = LegacySnapshotPreview(
+            recordCount = 2,
+            exportedAt = "2026-12-26T13:14:15Z",
+            deviceName = "Legacy",
+            savedAt = "2026-12-26T13:14:15Z"
+        )
+        val legacyPresent = LegacySnapshotReadResult.Present(
+            preview,
+            LocalVaultBackup(
+                localSnapshotSchema = 1,
+                savedAt = preview.savedAt,
+                recordCount = 2,
+                deviceName = "Legacy",
+                payloadSchemaVersion = 2,
+                payload = "{}"
+            )
+        )
+        val legacyWaiting = PasswordVaultSyncSnapshot(
+            address = addressA,
+            keyboard = KeyboardSyncState.initialized(5UL),
+            cache = VaultCacheReadResult.Missing,
+            legacySnapshot = legacyPresent
+        )
+
+        val migrate = LegacyMigrationConfirmationPolicy.plan(legacyWaiting, addressA, 5UL)
+        assertEquals(LegacyMigrationConfirmationPlan.MigrateNow(5UL), migrate)
+        assertEquals(
+            true,
+            LegacyMigrationConfirmationPolicy.confirmationFlag(migrate)
+        )
+        val missingPayload = LegacyMigrationConfirmationPolicy.plan(legacyWaiting, addressA, null)
+        assertTrue(missingPayload is LegacyMigrationConfirmationPlan.Reject)
+        assertEquals(
+            false,
+            LegacyMigrationConfirmationPolicy.confirmationFlag(missingPayload)
+        )
+
+        val offline = LegacyMigrationConfirmationPolicy.plan(
+            legacyWaiting.copy(keyboard = KeyboardSyncState.Disconnected),
+            addressA,
+            null
+        )
+        assertEquals(LegacyMigrationConfirmationPlan.ConfirmAndAwaitSync, offline)
+        assertEquals(
+            true,
+            LegacyMigrationConfirmationPolicy.confirmationFlag(offline)
+        )
+
+        // Confirm first: refresh can then act on the confirmed state.
+        val confirmed = PasswordVaultSyncStateReducer.onLegacyMigrationConfirmed(legacyWaiting)
+        assertEquals(PasswordVaultSyncDecision.InitializeCacheAndRetireLegacy, confirmed.decision)
+
+        // Refresh first: a queued confirmation converges to a success/no-op
+        // instead of reporting a false cache-changed error.
+        val migrated = PasswordVaultSyncSnapshot(
+            address = addressA,
+            keyboard = KeyboardSyncState.initialized(5UL),
+            cache = loaded(entry(revision = 5UL)),
+            legacySnapshot = LegacySnapshotReadResult.Missing
+        )
+        val alreadyMigrated = LegacyMigrationConfirmationPolicy.plan(migrated, addressA, 5UL)
+        assertEquals(LegacyMigrationConfirmationPlan.AlreadyMigrated, alreadyMigrated)
+        assertFalse(alreadyMigrated is LegacyMigrationConfirmationPlan.Reject)
+        assertEquals(
+            false,
+            LegacyMigrationConfirmationPolicy.confirmationFlag(alreadyMigrated)
+        )
+
+        // Refresh wrote the cache but legacy deletion is still pending.
+        val retirementPending = migrated.copy(legacySnapshot = legacyPresent)
+        val retry = LegacyMigrationConfirmationPolicy.plan(retirementPending, addressA, 5UL)
+        assertEquals(LegacyMigrationConfirmationPlan.RetryLegacyRetirement, retry)
+        assertEquals(
+            true,
+            LegacyMigrationConfirmationPolicy.confirmationFlag(retry)
+        )
+
+        // Null/mismatched targets never write a confirmation residue.
+        val invalidNull = LegacyMigrationConfirmationPolicy.plan(legacyWaiting, null, 5UL)
+        assertEquals(LegacyMigrationConfirmationPlan.InvalidTarget, invalidNull)
+        assertNull(LegacyMigrationConfirmationPolicy.confirmationFlag(invalidNull))
+        val invalidMismatch = LegacyMigrationConfirmationPolicy.plan(
+            legacyWaiting,
+            addressB,
+            5UL
+        )
+        assertEquals(LegacyMigrationConfirmationPlan.InvalidTarget, invalidMismatch)
+        assertNull(LegacyMigrationConfirmationPolicy.confirmationFlag(invalidMismatch))
+        assertFalse(legacyWaiting.legacyMigrationConfirmed)
+
+        // A genuine unreadable cache still rejects and clears confirmation.
+        val corrupt = LegacyMigrationConfirmationPolicy.plan(
+            legacyWaiting.copy(cache = VaultCacheReadResult.Corrupt("bad")),
+            addressA,
+            5UL
+        )
+        assertTrue(corrupt is LegacyMigrationConfirmationPlan.Reject)
+        assertEquals(
+            false,
+            LegacyMigrationConfirmationPolicy.confirmationFlag(corrupt)
         )
     }
 
